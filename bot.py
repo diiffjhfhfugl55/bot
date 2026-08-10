@@ -1,0 +1,2855 @@
+import subprocess
+import sys
+
+def _ensure_installed(pip_name, import_name=None):
+    import_name = import_name or pip_name
+    try:
+        __import__(import_name)
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", pip_name])
+
+
+import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
+import uuid
+import re
+import random
+import threading
+import time
+import logging
+from datetime import datetime, timedelta
+import pytz
+
+# استيراد الداتابيز
+from database import Database
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("RouletteBot")
+
+class RouletteBot:
+    API_TOKEN = "8931547086:AAHPSyV1A7_sUFitr1TgCKB1rbs2WJH9npE"
+    ADMIN_ID =  8189264362 # حط معرفك أنت هنا
+    
+    # قائمة المطورين
+    DEVELOPERS = [8189264362]  # @QR_txx
+    
+    # القناة الإجبارية الواحدة
+    FORCED_CHANNEL = '@YNNYnnnnN'
+
+    def __init__(self):
+        self.bot = telebot.TeleBot(self.API_TOKEN)
+        self.db = Database()  # ربط الداتابيز هنا
+        self.user_states = {}
+        self.user_temp_data = {}
+        self.user_bound_channels = {}
+        self.active_roulettes = {}
+        self.banned_from_creator_roulettes = {}
+        self.global_forced_channels = {}
+        self.baghdad_tz = pytz.timezone('Asia/Baghdad')
+        self.bot_active = True
+        self.total_users_count = 0
+        self.known_users = set()
+        
+        # المسابقات هتتحمل من الداتابيز عند بدء التشغيل
+        self.active_contests = {}
+        self.contest_participants = {}
+        self.contest_votes = {}
+        self.user_votes = {}
+        self.contest_verification = {}
+        self.contest_participant_messages = {}
+        self.finished_contests = set()  # للمسابقات المنتهية
+
+        self.ROULETTE_TEXT_PROMPT = (
+            "أرسل كليشة السحب\n\n"
+            "1 - للتشويش: <code>&lt;tg-spoiler&gt;&lt;/tg-spoiler&gt;</code>\n"
+            "<tg-spoiler>مثال</tg-spoiler>\n\n"
+            "2 - للتعريض: <code>&lt;b&gt;&lt;/b&gt;</code>\n"
+            "<b>مثال</b>\n\n"
+            "3 - لجعل النص مائل: <code>&lt;i&gt;&lt;/i&gt;</code>\n"
+            "<i>مثال</i>\n\n"
+            "4 - للاقتباس: <code>&lt;blockquote&gt;&lt;/blockquote&gt;</code>\n"
+            "<blockquote>مثال</blockquote>\n\n"
+            "رجاءً عدم إرسال روابط نهائياً 🚫"
+        )
+
+        self.CHANNEL_BINDING_INSTRUCTIONS = (
+            "1️⃣ أضف البوت كمشرف في قناتك.\n"
+            "2️⃣ قم بإعادة توجيه أي رسالة من قناتك إلى البوت.\n\n"
+            "📌 ملاحظة:\n"
+            "جميع المشرفين الآخرين في القناة سيتمكنون أيضًا من استخدام البوت بعد إضافته."
+        )
+
+        self.CONDITIONAL_CHANNEL_QUESTION = "هل تريد إضافة قناة شرط؟\n\nعند إضافة قناة شرط لن يتمكن أحد من المشاركة في السحب قبل الانضمام لقناة الشرط."
+        self.SEND_CONDITIONAL_CHANNEL_LINK = "أرسل رابط القناة الشرطية (مثال: @YourChannel / https://t.me/YourChannel)"
+        self.NOT_YOUR_COMMAND_MSG = "هذا الأمر مخصص لمنشئ الروليت فقط. "
+        self.BOT_MAINTENANCE_MSG = "البوت متوقف حالياً للصيانة."
+        self.FORCED_CHANNEL_PROMPT_MSG = "⚠️ عليك الانضمام إلى القناة الإجبارية للمتابعة:\n"
+        self.ROULETTE_TYPE_TEXT_NORMAL = "الروليت العادي: سحب مجاني بدون شروط خاصة"
+        self.ROULETTE_TYPE_TEXT_PROTECTED = "الروليت المحمي: سحب محمي ضد الرشق"
+        self.DRAW_METHOD_TEXT_MANUAL = "• سحب يدوي: تحكم كامل في توقيت السحب من ادوس بدء روليت يبدء"
+        self.DRAW_METHOD_TEXT_AUTOMATIC = "• سحب تلقائي: سحب آلي بعد انتهاء المدة "
+
+        # إضافة القناة الإجبارية تلقائياً عند بدء التشغيل
+        self._initialize_forced_channel()
+        
+        self.register_handlers()
+
+    def _initialize_forced_channel(self):
+        """تهيئة القناة الإجبارية عند بدء البوت"""
+        try:
+            if self.FORCED_CHANNEL:
+                chat = self.bot.get_chat(self.FORCED_CHANNEL)
+                if chat.type == 'channel':
+                    self.global_forced_channels[chat.id] = {
+                        'title': chat.title,
+                        'username': chat.username
+                    }
+                    logger.info(f"تم إضافة القناة الإجبارية: {chat.title}")
+                else:
+                    logger.warning(f"القناة {self.FORCED_CHANNEL} ليست قناة صالحة")
+        except Exception as e:
+            logger.warning(f"لا يمكن إضافة القناة {self.FORCED_CHANNEL}: البوت ليس مشرفاً أو القناة غير موجودة - {e}")
+
+    def is_developer(self, user_id):
+        """التحقق من أن المستخدم مطور"""
+        return user_id in self.DEVELOPERS or user_id == self.ADMIN_ID
+
+    def add_developer(self, user_id):
+        """إضافة مطور جديد"""
+        if user_id not in self.DEVELOPERS:
+            self.DEVELOPERS.append(user_id)
+            return True
+        return False
+
+    def remove_developer(self, user_id):
+        """إزالة مطور"""
+        if user_id in self.DEVELOPERS and user_id != self.ADMIN_ID:
+            self.DEVELOPERS.remove(user_id)
+            return True
+        return False
+
+    def main_menu_kb(self, user_id):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("🏆 مسابقة تصويتات", callback_data="start_contest_select_channel", style="primary"))
+        kb.add(InlineKeyboardButton("🎰 بدء روليت", callback_data="start_roulette_select_channel_prompt", style="danger"))
+        kb.add(InlineKeyboardButton("📢 قنواتي", callback_data="my_channels_menu", style="success"),
+               InlineKeyboardButton("🔔 ذكرني إذا فزت", callback_data="remind_me_global_info", style="success"))
+        kb.add(InlineKeyboardButton("👤 مطور البوت", url="https://t.me/QR_txx", style="danger"), 
+               InlineKeyboardButton("📢 قناه البوت", url="https://t.me/YNNYnnnnN", style="danger"))
+        kb.add(InlineKeyboardButton("❓ المساعدة", callback_data="show_help_info", style="danger"))
+        
+        if self.is_developer(user_id):
+            kb.add(InlineKeyboardButton("⚙️ لوحة الأدمن", callback_data="admin_panel", style="success"))
+        return kb
+
+    def admin_panel_kb(self):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("📊 عرض الإحصائيات", callback_data="show_bot_stats", style="danger"))
+        kb.add(InlineKeyboardButton("➕ إضافة قناة اشتراك إجباري", callback_data="add_global_forced_channel_prompt", style="success"))
+        kb.add(InlineKeyboardButton("➖ إزالة قناة اشتراك إجباري", callback_data="remove_global_forced_channel_prompt", style="success"))
+        kb.add(InlineKeyboardButton("➕ إضافة مطور", callback_data="add_developer_prompt", style="primary"))
+        kb.add(InlineKeyboardButton("➖ حذف مطور", callback_data="remove_developer_prompt", style="danger"))
+        if self.bot_active:
+            kb.add(InlineKeyboardButton("⏹ إيقاف البوت", callback_data="stop_bot_for_maintenance", style="success"))
+        else:
+            kb.add(InlineKeyboardButton("▶️ تشغيل البوت", callback_data="start_bot_from_maintenance", style="primary"))
+        kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="back_to_main_menu", style="primary"))
+        return kb
+
+    def my_channels_kb(self):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("➕ إضافة قناة", callback_data="add_channel_prompt", style="primary"))
+        kb.add(InlineKeyboardButton("📋 عرض قنواتي", callback_data="view_my_channels", style="danger"))
+        kb.add(InlineKeyboardButton("🗑️ حذف قناة", callback_data="delete_channel_prompt", style="success"))
+        kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="back_to_main_menu", style="danger"))
+        return kb
+
+    def contest_end_type_kb(self):
+        """أزرار اختيار نوع إنهاء المسابقة"""
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            InlineKeyboardButton("⏰ بوقت محدد", callback_data="contest_end_time"),
+            InlineKeyboardButton("🎯 بعدد تصويتات", callback_data="contest_end_votes")
+        )
+        kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="back_to_main_menu"))
+        return kb
+
+    def contest_duration_kb(self):
+        """أزرار اختيار مدة المسابقة"""
+        kb = InlineKeyboardMarkup(row_width=3)
+        kb.add(
+            InlineKeyboardButton("🕐 1 ساعة", callback_data="contest_duration_1"),
+            InlineKeyboardButton("🕑 2 ساعة", callback_data="contest_duration_2"),
+            InlineKeyboardButton("🕒 3 ساعات", callback_data="contest_duration_3")
+        )
+        kb.add(
+            InlineKeyboardButton("🕓 4 ساعات", callback_data="contest_duration_4"),
+            InlineKeyboardButton("🕔 5 ساعات", callback_data="contest_duration_5"),
+            InlineKeyboardButton("🕕 6 ساعات", callback_data="contest_duration_6")
+        )
+        kb.add(
+            InlineKeyboardButton("🕛 12 ساعة", callback_data="contest_duration_12"),
+            InlineKeyboardButton("🕐 24 ساعة", callback_data="contest_duration_24"),
+            InlineKeyboardButton("🕑 48 ساعة", callback_data="contest_duration_48")
+        )
+        kb.add(
+            InlineKeyboardButton("📅 يوم", callback_data="contest_duration_1day"),
+            InlineKeyboardButton("🔙 رجوع", callback_data="back_to_main_menu")
+        )
+        return kb
+
+    def roulette_type_selection_kb(self):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("الروليت العادي", callback_data="select_roulette_type_normal", style="success"))
+        kb.add(InlineKeyboardButton("الروليت المحمي", callback_data="select_roulette_type_protected", style="success"))
+        kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="start_roulette_select_channel_prompt", style="danger"))
+        return kb
+
+    def draw_method_selection_kb(self):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("سحب يدوي", callback_data="select_draw_method_manual", style="primary"))
+        kb.add(InlineKeyboardButton("سحب تلقائي", callback_data="select_draw_method_automatic", style="danger"))
+        kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="select_roulette_type_prompt", style="success"))
+        return kb
+
+    def auto_draw_duration_unit_kb(self):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("بالدقائق", callback_data="auto_draw_unit_minutes", style="primary"))
+        kb.add(InlineKeyboardButton("بالساعات", callback_data="auto_draw_unit_hours", style="primary"))
+        kb.add(InlineKeyboardButton("بالأيام", callback_data="auto_draw_unit_days", style="danger"))
+        kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="select_draw_method_prompt", style="success"))
+        return kb
+
+    def roulette_creation_options_kb(self):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("تعديل الكليشة", callback_data="choose_style_instructions", style="success"))
+        kb.add(InlineKeyboardButton("إضافة قناة شرط", callback_data="prompt_conditional_channel", style="danger"))
+        kb.add(InlineKeyboardButton("تخطي", callback_data="skip_conditional_channel", style="danger"))
+        return kb
+
+    def conditional_channel_choice_kb(self):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("إضافة رابط قناة", callback_data="send_conditional_channel_link_prompt", style="danger"))
+        kb.add(InlineKeyboardButton("تخطي", callback_data="skip_conditional_channel", style="danger"))
+        kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="back_to_roulette_creation_options", style="success"))
+        return kb
+
+    def get_channel_roulette_markup(self, roulette_id, is_active, is_draw_manual):
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("🎯 المشاركة في السحب", callback_data=f"join_roulette_{roulette_id}", style="success"))
+        kb.add(InlineKeyboardButton("🔔 ذكرني إذا فزت", callback_data=f"remind_me_roulette_{roulette_id}", style="danger"))
+
+        r = self.active_roulettes.get(roulette_id)
+
+        if r and is_draw_manual and not r.get('final_winners_determined', False):
+            if r['active']:
+                kb.add(InlineKeyboardButton("⏹ إيقاف المشاركة", callback_data=f"toggle_participation_{roulette_id}", style="danger"))
+            else:
+                kb.add(InlineKeyboardButton("▶️ تشغيل المشاركة", callback_data=f"toggle_participation_{roulette_id}", style="danger"))
+
+            if len(r['participants']) > 0:
+                if r.get('draw_started_manually', False) and len(r.get('current_draw_pool', [])) > r['winners_count']:
+                    kb.add(InlineKeyboardButton("⚡ استبعاد مشارك آخر", callback_data=f"start_draw_{roulette_id}", style="success"))
+                elif not r.get('draw_started_manually', False) and len(r['participants']) > r['winners_count']:
+                    kb.add(InlineKeyboardButton("🚀 ابدأ السحب", callback_data=f"start_draw_{roulette_id}", style="success"))
+
+        kb.add(InlineKeyboardButton("📋 عرض المشاركين", callback_data=f"view_participants_{roulette_id}", style="danger"))
+        return kb
+
+    def creator_exclude_kb(self, roulette_id, participant_id):
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton("🚫 استبعاد هذا المشارك", callback_data=f"exclude_participant_{roulette_id}_{participant_id}", style="danger"))
+        return kb
+
+    def get_contest_markup(self, contest_id):
+        kb = InlineKeyboardMarkup(row_width=1)
+        bot_username = self.bot.get_me().username
+        kb.add(InlineKeyboardButton("🎯 المشاركة في المسابقة", url=f"https://t.me/{bot_username}?start=contest_{contest_id}"))
+        return kb
+
+    def get_participant_vote_markup(self, contest_id, participant_id, participant_name):
+        kb = InlineKeyboardMarkup(row_width=2)
+        bot_username = self.bot.get_me().username
+        kb.add(InlineKeyboardButton(f"👍 تصويت", url=f"https://t.me/{bot_username}?start=vote_{contest_id}_{participant_id}", style="danger"))
+        kb.add(InlineKeyboardButton("📊 عدد الأصوات", callback_data=f"contest_votes_{contest_id}_{participant_id}"))
+        return kb
+
+    def get_verification_markup(self, contest_id, participant_id):
+        emojis = ["🇨🇦", "👤", "🧐", "✅", "⭐", "❤️", "🔥", "💎", "🌟", "🎯"]
+        correct_emoji = random.choice(emojis)
+        options = random.sample(emojis, 3)
+        if correct_emoji not in options:
+            options[random.randint(0, 2)] = correct_emoji
+        random.shuffle(options)
+        
+        kb = InlineKeyboardMarkup(row_width=3)
+        for emoji in options:
+            kb.add(InlineKeyboardButton(emoji, callback_data=f"verify_{contest_id}_{participant_id}_{emoji}"))
+        return kb, correct_emoji
+
+    def _is_channel_member(self, channel_id, user_id):
+        try:
+            member = self.bot.get_chat_member(channel_id, user_id)
+            return member.status not in ['left', 'kicked']
+        except Exception:
+            return False
+
+    def _is_channel_admin_or_owner(self, channel_id, user_id):
+        try:
+            member = self.bot.get_chat_member(channel_id, user_id)
+            return member.status in ['administrator', 'creator']
+        except Exception:
+            return False
+
+    def _get_channel_info_from_link(self, link):
+        match_username = re.match(r"^(?:https?://t\.me/)?@?([a-zA-Z0-9_]+)$", link)
+        if match_username:
+            return "@" + match_username.group(1)
+        return None
+
+    def _update_roulette_message(self, roulette_id):
+        r = self.active_roulettes.get(roulette_id)
+        if not r:
+            return
+
+        try:
+            initial_participants_count = len(r['participants'])
+            current_draw_pool_count = len(r['current_draw_pool']) if r.get('current_draw_pool') else 0
+
+            if r['main_channel_username']:
+                channel_display = f"<a href='https://t.me/{r['main_channel_username']}'>{r['main_channel_title']}</a>"
+            else:
+                channel_display = f"\"{r['main_channel_title']}\""
+            header_text = f"بدءَ روليت في قناة {channel_display} "
+            updated_text = f"{header_text}\n\n{r['text']}"
+
+            if r.get('final_winners_determined', False):
+                winners_usernames = []
+                for winner_id in r['winners']:
+                    try:
+                        winner_info = self.bot.get_chat(winner_id)
+                        winners_usernames.append(f"<a href='tg://user?id={winner_id}'>{winner_info.first_name or winner_info.username or f'المستخدم {winner_id}'}</a>")
+                    except Exception:
+                        winners_usernames.append(f"<a href='tg://user?id={winner_id}'>المستخدم {winner_id}</a>")
+                updated_text += "\n\nالفائزون بالروليت :\n" + "\n".join(winners_usernames)
+            elif r.get('draw_started_manually', False) or r['draw_method'] == 'automatic':
+                updated_text += f"\n\nعدد المشاركين في الروليت : \"{current_draw_pool_count}\" "
+                if len(r.get('current_draw_pool', [])) > r['winners_count']:
+                    if r.get('last_eliminated') is not None:
+                        try:
+                            eliminated_info = self.bot.get_chat(r['last_eliminated'])
+                            eliminated_name = eliminated_info.first_name if eliminated_info.first_name else f"المستخدم {r['last_eliminated']}"
+                            updated_text += f"\n\nآخر مستبعد : <a href='tg://user?id={r['last_eliminated']}'>{eliminated_name}</a>"
+                        except Exception:
+                            updated_text += f"\n\nآخر مستبعد : <a href='tg://user?id={r['last_eliminated']}'>المستخدم {r['last_eliminated']}</a>"
+                    updated_text += f"\nالمتبقون: {len(r['current_draw_pool'])}"
+                elif len(r.get('current_draw_pool', [])) == r['winners_count'] and r['winners_count'] > 0:
+                    r['winners'] = list(r['current_draw_pool'])
+                    r['final_winners_determined'] = True
+                    r['active'] = False
+                    winners_usernames = []
+                    for winner_id in r['winners']:
+                        try:
+                            winner_info = self.bot.get_chat(winner_id)
+                            winners_usernames.append(f"<a href='tg://user?id={winner_id}'>{winner_info.first_name or winner_info.username or f'المستخدم {winner_id}'}</a>")
+                        except Exception:
+                            winners_usernames.append(f"<a href='tg://user?id={winner_id}'>المستخدم {winner_id}</a>")
+                    updated_text += "\n\nالفائزون بالروليت :\n" + "\n".join(winners_usernames)
+            else:
+                updated_text += f"\n\nعدد المشاركين في الروليت : \"{initial_participants_count}\" "
+                updated_text += "\n\nحالة السحب : لم يبدأ بعد."
+
+            if not r['active'] and not r.get('final_winners_determined', False) and not r.get('draw_started_manually', False):
+                updated_text += "\nالمشاركة متوقفة حالياً. "
+
+            if r['draw_method'] == 'automatic' and not r.get('final_winners_determined', False):
+                draw_time = datetime.fromtimestamp(r['draw_time_unix'], tz=pytz.utc).astimezone(self.baghdad_tz)
+                updated_text += f"\nموعد السحب النهائي : {draw_time.strftime('%Y-%m-%d %H:%M:%S')}"
+                if r['active'] and r.get('draw_started_manually', False):
+                    updated_text += "\nالسحب التلقائي قيد التقدم... "
+
+            self.bot.edit_message_text(
+                chat_id=r['main_channel_id'],
+                message_id=r['channel_message_id'],
+                text=updated_text,
+                parse_mode="HTML",
+                reply_markup=self.get_channel_roulette_markup(roulette_id, r['active'], r['draw_method'] == 'manual')
+            )
+        except Exception:
+            pass
+
+    def _perform_draw(self, roulette_id):
+        r = self.active_roulettes.get(roulette_id)
+        if not r:
+            return
+
+        if r['final_winners_determined']:
+            return
+
+        if not r.get('current_draw_pool'):
+            r['current_draw_pool'] = set(r['participants'])
+            r['last_eliminated'] = None
+
+        if len(r['current_draw_pool']) <= r['winners_count']:
+            r['winners'] = list(r['current_draw_pool'])
+            r['final_winners_determined'] = True
+            r['active'] = False
+            self._update_roulette_message(roulette_id)
+
+            try:
+                self.bot.send_message(r['creator_id'], "تم تحديد الفائزين النهائيين! ")
+            except Exception:
+                pass
+
+            for winner_id in r['winners']:
+                if winner_id in r['reminders']:
+                    try:
+                        winner_info = self.bot.get_chat(winner_id)
+                        self.bot.send_message(
+                            winner_id,
+                            f"تهانينا! لقد فزت في السحب! \n\n{r['text']}\n\nيمكنك التحقق من الفائزين في القناة: <a href='https://t.me/{r['main_channel_username']}'>{r['main_channel_title']}</a> ",
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
+            return
+
+        eliminated_id = random.choice(list(r['current_draw_pool']))
+        r['current_draw_pool'].discard(eliminated_id)
+        r['last_eliminated'] = eliminated_id
+
+        self._update_roulette_message(roulette_id)
+
+        try:
+            eliminated_info = self.bot.get_chat(eliminated_id)
+            eliminated_name = eliminated_info.first_name if eliminated_info.first_name else f"المستخدم {eliminated_id}"
+            self.bot.send_message(r['creator_id'], f"تم استبعاد: <a href='tg://user?id={eliminated_id}'>{eliminated_name}</a> \nالمتبقون: {len(r['current_draw_pool'])}", parse_mode="HTML")
+        except Exception:
+            pass
+
+        if r['draw_method'] == 'automatic' and not r['final_winners_determined']:
+            timer = threading.Timer(5, self._perform_draw, args=[roulette_id])
+            timer.start()
+            self.active_roulettes[roulette_id]['auto_draw_timer'] = timer
+
+    def _publish_roulette(self, user_id):
+        data = self.user_temp_data.get(user_id)
+        if not data or 'roulette_text' not in data or 'main_channel_id' not in data or 'winners_count' not in data or 'draw_method' not in data:
+            self.bot.send_message(user_id, "حدث خطأ: بيانات الروليت غير مكتملة. يرجى البدء من جديد عبر /start. ")
+            return
+
+        roulette_id = uuid.uuid4().hex[:12]
+
+        if data['main_channel_username']:
+            channel_display = f"<a href='https://t.me/{data['main_channel_username']}'>{data['main_channel_title']}</a>"
+        else:
+            channel_display = f"\"{data['main_channel_title']}\""
+        header_text = f"بدءَ روليت في قناة {channel_display} "
+        initial_text = f"{header_text}\n\n{data['roulette_text']}\n\nعدد المشاركين في الروليت : \"0\" \n\nحالة السحب : لم يبدأ بعد."
+
+        if data['draw_method'] == 'automatic':
+            draw_time_utc = datetime.fromtimestamp(data['draw_time_unix'], tz=pytz.utc)
+            draw_time_baghdad = draw_time_utc.astimezone(self.baghdad_tz)
+            initial_text += f"\nموعد السحب النهائي : {draw_time_baghdad.strftime('%Y-%m-%d %H:%M:%S')} "
+
+        try:
+            channel_message = self.bot.send_message(
+                chat_id=data['main_channel_id'],
+                text=initial_text,
+                parse_mode="HTML",
+                reply_markup=self.get_channel_roulette_markup(roulette_id, True, data['draw_method'] == 'manual')
+            )
+
+            self.active_roulettes[roulette_id] = {
+                'creator_id': user_id,
+                'main_channel_id': data['main_channel_id'],
+                'main_channel_username': data['main_channel_username'],
+                'main_channel_title': data['main_channel_title'],
+                'channel_message_id': channel_message.message_id,
+                'text': data['roulette_text'],
+                'conditional_channel_id': data.get('conditional_channel_id'),
+                'conditional_channel_username': data.get('conditional_channel_username'),
+                'winners_count': data['winners_count'],
+                'participants': set(),
+                'current_draw_pool': set(),
+                'active': True,
+                'draw_started_manually': False,
+                'winners': [],
+                'last_eliminated': None,
+                'final_winners_determined': False,
+                'reminders': set(),
+                'roulette_type': data['roulette_type'],
+                'draw_method': data['draw_method'],
+                'draw_time_unix': data.get('draw_time_unix'),
+                'auto_draw_timer': None
+            }
+
+            if data['draw_method'] == 'automatic':
+                delay = data['draw_time_unix'] - time.time()
+                if delay < 0:
+                    delay = 1
+                    self.bot.send_message(user_id, "موعد السحب التلقائي كان في الماضي، سيتم بدء السحب تلقائياً بعد لحظات. ")
+                timer = threading.Timer(delay, self._start_automatic_draw_process, args=[roulette_id])
+                timer.start()
+                self.active_roulettes[roulette_id]['auto_draw_timer'] = timer
+
+            self.bot.send_message(
+                user_id,
+                f"تم نشر الروليت في القناة: @{data['main_channel_username']} \n\nتحكم بالروليت الخاص بك من خلال رسالة السحب في القناة (ID: {roulette_id})."
+            )
+            self.bot.send_message(user_id, "تم إنشاء الروليت بنجاح ونشره! ")
+
+        except Exception as e:
+            self.bot.send_message(user_id, f"فشل في النشر داخل القناة. تأكد أن البوت مشرف ولديه صلاحية إرسال الرسائل. \nالخطأ: {e}")
+            self.active_roulettes.pop(roulette_id, None)
+
+    def _start_automatic_draw_process(self, roulette_id):
+        r = self.active_roulettes.get(roulette_id)
+        if not r:
+            return
+
+        if not r['participants']:
+            try:
+                self.bot.send_message(r['creator_id'], "السحب التلقائي لم يبدأ: لا يوجد مشاركون. 🚫")
+            except Exception:
+                pass
+            r['active'] = False
+            r['final_winners_determined'] = True
+            self._update_roulette_message(roulette_id)
+            return
+
+        r['draw_started_manually'] = True
+        r['active'] = False
+        r['current_draw_pool'] = set(r['participants'])
+        self._update_roulette_message(roulette_id)
+        try:
+            self.bot.send_message(r['creator_id'], "بدأ السحب التلقائي الآن! ")
+        except Exception:
+            pass
+        self._perform_draw(roulette_id)
+
+    def _check_bot_status(self, message):
+        if self.is_developer(message.from_user.id):
+            return True
+            
+        if not self.bot_active:
+            self.bot.send_message(message.chat.id, self.BOT_MAINTENANCE_MSG)
+            return False
+        return True
+
+    def _check_bot_status_callback(self, call):
+        if self.is_developer(call.from_user.id):
+            return True
+            
+        if not self.bot_active:
+            try:
+                self.bot.answer_callback_query(call.id, self.BOT_MAINTENANCE_MSG, show_alert=True)
+            except:
+                pass
+            return False
+        return True
+    
+    def _check_global_forced_subscription_message(self, message):
+        user_id = message.from_user.id
+        if self.is_developer(user_id):
+            return True
+            
+        if not self.global_forced_channels:
+            return True
+
+        missing_channels_info = []
+        for cid, c_info in self.global_forced_channels.items():
+            if not self._is_channel_member(cid, user_id):
+                link_to_send = f"https://t.me/{c_info['username']}" if c_info['username'] else f"{c_info['title']}"
+                missing_channels_info.append(f"• {link_to_send}")
+        
+        if missing_channels_info:
+            message_text = self.FORCED_CHANNEL_PROMPT_MSG + "\n".join(missing_channels_info)
+            message_text += "\n\n📌 يرجى الاشتراك في القناة للمتابعة."
+            self.bot.send_message(user_id, message_text, parse_mode="HTML")
+            return False
+        return True
+
+    def _check_global_forced_subscription_callback(self, call):
+        user_id = call.from_user.id
+        if self.is_developer(user_id):
+            return True
+            
+        if not self.global_forced_channels:
+            return True
+
+        missing_channels_info = []
+        for cid, c_info in self.global_forced_channels.items():
+            if not self._is_channel_member(cid, user_id):
+                link_to_send = f"https://t.me/{c_info['username']}" if c_info['username'] else f"{c_info['title']}"
+                missing_channels_info.append(f"• {link_to_send}")
+        
+        if missing_channels_info:
+            message_text = self.FORCED_CHANNEL_PROMPT_MSG + "\n".join(missing_channels_info)
+            message_text += "\n\n📌 يرجى الاشتراك في القناة للمتابعة."
+            try:
+                self.bot.answer_callback_query(call.id, "⚠️ عليك الاشتراك في القناة الإجبارية!", show_alert=True)
+            except:
+                pass
+            self.bot.send_message(user_id, message_text, parse_mode="HTML")
+            return False
+        return True
+
+    def _check_contest_channel_subscription(self, contest_id, user_id):
+        """التحقق من اشتراك المستخدم في قناة المسابقة"""
+        contest = self.active_contests.get(contest_id)
+        if not contest:
+            return False
+        
+        if self.is_developer(user_id):
+            return True
+        
+        # فحص القناة الإجبارية
+        if self.global_forced_channels:
+            for cid, c_info in self.global_forced_channels.items():
+                if not self._is_channel_member(cid, user_id):
+                    return False
+        
+        channel_id = contest['main_channel_id']
+        return self._is_channel_member(channel_id, user_id)
+
+    def _check_contest_winner(self, contest_id):
+        """التحقق من وجود فائز في المسابقة (بناءً على عدد التصويتات)"""
+        contest = self.active_contests.get(contest_id)
+        if not contest:
+            return None
+        
+        # إذا كانت المسابقة منتهية بالفعل
+        if not contest.get('active', True):
+            return None
+        
+        target_votes = contest.get('target_votes')
+        if not target_votes:
+            return None
+        
+        # التحقق من جميع المشاركين
+        for participant_id, votes in self.contest_votes.get(contest_id, {}).items():
+            if len(votes) >= target_votes:
+                return participant_id
+        
+        return None
+
+    def _finish_contest(self, contest_id, winner_id=None):
+        """إنهاء المسابقة وإعلان الفائز"""
+        contest = self.active_contests.get(contest_id)
+        if not contest or not contest.get('active', True):
+            return
+        
+        contest['active'] = False
+        self.finished_contests.add(contest_id)
+        
+        # إعلان الفائز
+        if winner_id:
+            try:
+                winner_info = self.bot.get_chat(winner_id)
+                winner_name = winner_info.first_name or winner_info.username or f"المستخدم {winner_id}"
+                winner_link = f"<a href='tg://user?id={winner_id}'>{winner_name}</a>"
+            except:
+                winner_link = f"المستخدم {winner_id}"
+            
+            votes_count = len(self.contest_votes.get(contest_id, {}).get(winner_id, set()))
+            
+            # 1. إرسال إشعار الفوز في القناة (رسالة جديدة)
+            try:
+                channel_winner_text = (
+                    f"🏆 **تهانينا! تم تتويج الفائز!** 🏆\n\n"
+                    f"🎉 **الفائز:** {winner_link}\n"
+                    f"🎯 عدد الأصوات: {votes_count}\n\n"
+                    f"👏 ألف مبروك للفائز وشكراً لجميع المشاركين!"
+                )
+                self.bot.send_message(
+                    chat_id=contest['main_channel_id'],
+                    text=channel_winner_text,
+                    parse_mode="HTML"
+                )
+            except Exception as e:
+                print(f"خطأ في إرسال إشعار القناة: {e}")
+
+            # 2. تحديث رسالة المسابقة في القناة
+            try:
+                updated_text = (
+                    f"🏆 **مسابقة تصويتات - انتهت!** 🏆\n\n"
+                    f"{contest['text']}\n\n"
+                    f"🎉 **الفائز:** {winner_link}\n"
+                    f"🎯 عدد الأصوات: {votes_count}\n\n"
+                    f"📌 شكراً لجميع المشاركين!"
+                )
+                self.bot.edit_message_text(
+                    chat_id=contest['main_channel_id'],
+                    message_id=contest['channel_message_id'],
+                    text=updated_text,
+                    parse_mode="HTML"
+                )
+            except Exception as e:
+                print(f"خطأ في تحديث رسالة المسابقة: {e}")
+            
+            # 3. إشعار الفائز في الخاص
+            try:
+                self.bot.send_message(
+                    winner_id,
+                    f"🎉 **تهانينا! لقد فزت في المسابقة!** 🎉\n\n"
+                    f"📝 المسابقة: {contest['text'][:100]}...\n"
+                    f"🎯 عدد الأصوات: {votes_count}\n\n"
+                    f"📢 تم الإعلان عن فوزك في القناة: https://t.me/{contest['main_channel_username']}"
+                )
+            except Exception as e:
+                print(f"خطأ في إشعار الفائز في الخاص: {e}")
+            
+            # 4. إشعار منشئ المسابقة
+            try:
+                self.bot.send_message(
+                    contest['creator_id'],
+                    f"🏆 **انتهت المسابقة!** 🏆\n\n"
+                    f"🎉 الفائز: {winner_link}\n"
+                    f"🎯 عدد الأصوات: {votes_count}\n\n"
+                    f"📢 تم الإعلان في القناة: https://t.me/{contest['main_channel_username']}"
+                )
+            except Exception as e:
+                print(f"خطأ في إشعار المنشئ: {e}")
+            
+            # حفظ الفائز في الداتابيز
+            try:
+                self.db.add_finished_contest(contest_id, winner_id, winner_name, votes_count)
+            except Exception as e:
+                print(f"خطأ في حفظ الفائز بالداتابيز: {e}")
+                
+        else:
+            # لا يوجد فائز
+            try:
+                updated_text = (
+                    f"🏆 **مسابقة تصويتات - انتهت!** 🏆\n\n"
+                    f"{contest['text']}\n\n"
+                    f"⚠️ **لم يصل أي مشارك إلى العدد المطلوب من التصويتات**\n\n"
+                    f"📌 شكراً لجميع المشاركين!"
+                )
+                self.bot.edit_message_text(
+                    chat_id=contest['main_channel_id'],
+                    message_id=contest['channel_message_id'],
+                    text=updated_text,
+                    parse_mode="HTML"
+                )
+            except Exception as e:
+                print(f"خطأ في تحديث رسالة المسابقة: {e}")
+
+    def _publish_contest(self, user_id):
+        data = self.user_temp_data.get(user_id)
+        if not data or 'contest_text' not in data or 'contest_main_channel_id' not in data:
+            self.bot.send_message(user_id, "❌ حدث خطأ: بيانات المسابقة غير مكتملة.")
+            return
+
+        contest_id = uuid.uuid4().hex[:12]
+        
+        end_type = data.get('contest_end_type', 'time')
+        duration_hours = data.get('contest_duration_hours', 24)
+        target_votes = data.get('contest_target_votes')
+        
+        end_time = datetime.now(self.baghdad_tz) + timedelta(hours=duration_hours)
+        
+        # بناء نص المسابقة
+        if end_type == 'time':
+            end_text = f"⏰ **تنتهي في:** {end_time.strftime('%Y-%m-%d %H:%M')}\n⏳ **مدة المسابقة:** {duration_hours} ساعة"
+        else:
+            end_text = f"🎯 **الهدف:** {target_votes} تصويت\n🏆 **الفائز:** أول من يصل إلى {target_votes} تصويت"
+        
+        contest_text = (
+            f"🏆 **مسابقة تصويتات** 🏆\n\n"
+            f"{data['contest_text']}\n\n"
+            f"{end_text}\n"
+            f"📊 عدد المشاركين: 0"
+        )
+        
+        try:
+            channel_message = self.bot.send_message(
+                chat_id=data['contest_main_channel_id'],
+                text=contest_text,
+                parse_mode="Markdown",
+                reply_markup=self.get_contest_markup(contest_id)
+            )
+
+            self.active_contests[contest_id] = {
+                'creator_id': user_id,
+                'main_channel_id': data['contest_main_channel_id'],
+                'main_channel_username': data['contest_main_channel_username'],
+                'main_channel_title': data['contest_main_channel_title'],
+                'channel_message_id': channel_message.message_id,
+                'text': data['contest_text'],
+                'participants': {},
+                'votes': {},
+                'active': True,
+                'end_time': end_time,
+                'duration_hours': duration_hours,
+                'end_type': end_type,
+                'target_votes': target_votes
+            }
+            
+            self.contest_participants[contest_id] = {}
+            self.contest_votes[contest_id] = {}
+            
+            # حفظ المسابقة في الداتابيز
+            try:
+                self.db.save_contest(
+                    contest_id, user_id, 
+                    data['contest_main_channel_id'], 
+                    data['contest_main_channel_username'], 
+                    data['contest_main_channel_title'], 
+                    channel_message.message_id,
+                    data['contest_text'], 
+                    end_type, 
+                    duration_hours, 
+                    target_votes, 
+                    end_time.isoformat()
+                )
+            except Exception as e:
+                print(f"خطأ في حفظ المسابقة بالداتابيز: {e}")
+            
+            # جدولة نهاية المسابقة إذا كانت بالوقت
+            if end_type == 'time':
+                delay = (end_time - datetime.now(self.baghdad_tz)).total_seconds()
+                if delay > 0:
+                    timer = threading.Timer(delay, self._finish_contest, args=[contest_id, None])
+                    timer.start()
+                    self.active_contests[contest_id]['end_timer'] = timer
+            
+            self.bot.send_message(
+                user_id,
+                f"✅ تم نشر المسابقة في القناة: @{data['contest_main_channel_username']}\n\n"
+                f"{'⏰ المدة: ' + str(duration_hours) + ' ساعة' if end_type == 'time' else '🎯 الهدف: ' + str(target_votes) + ' تصويت'}\n"
+                f"🕒 تنتهي في: {end_time.strftime('%Y-%m-%d %H:%M')}\n\n"
+                f"📋 سيتمكن الأعضاء من المشاركة والتصويت الآن."
+            )
+
+        except Exception as e:
+            self.bot.send_message(user_id, f"❌ فشل في النشر: {e}")
+
+    def _publish_participant_message(self, contest_id, user_id, display_name):
+        contest = self.active_contests.get(contest_id)
+        if not contest or not contest.get('active', True):
+            return
+        
+        try:
+            user_info = self.bot.get_chat(user_id)
+            user_full_name = user_info.first_name if user_info.first_name else "مستخدم"
+            username = user_info.username
+            
+            if username:
+                display_link = f"<a href='https://t.me/{username}'>{user_full_name}</a>"
+            else:
+                display_link = f"<a href='tg://user?id={user_id}'>{user_full_name}</a>"
+            
+            end_type = contest.get('end_type', 'time')
+            end_time = contest.get('end_time')
+            target_votes = contest.get('target_votes')
+            
+            info_text = ""
+            if end_type == 'time' and end_time:
+                now = datetime.now(self.baghdad_tz)
+                if end_time > now:
+                    remaining = end_time - now
+                    hours = remaining.seconds // 3600
+                    minutes = (remaining.seconds % 3600) // 60
+                    info_text = f"\n⏰ متبقي: {hours} ساعة و {minutes} دقيقة"
+            elif end_type == 'votes' and target_votes:
+                info_text = f"\n🎯 الهدف: {target_votes} تصويت"
+            
+            participant_text = (
+                f"👤 **مشارك جديد**\n\n"
+                f"{display_link} انضم إلى المسابقة 🎉\n\n"
+                f"📊 عدد المشاركين: {len(contest['participants'])}{info_text}"
+            )
+            
+            sent_message = self.bot.send_message(
+                chat_id=contest['main_channel_id'],
+                text=participant_text,
+                parse_mode="HTML",
+                reply_markup=self.get_participant_vote_markup(contest_id, user_id, user_full_name)
+            )
+            
+            if contest_id not in self.contest_participant_messages:
+                self.contest_participant_messages[contest_id] = {}
+            self.contest_participant_messages[contest_id][user_id] = sent_message.message_id
+            
+        except Exception as e:
+            print(f"خطأ في نشر رسالة المشارك: {e}")
+
+    def _update_participant_message(self, contest_id, user_id):
+        contest = self.active_contests.get(contest_id)
+        if not contest:
+            return
+        
+        try:
+            message_id = self.contest_participant_messages.get(contest_id, {}).get(user_id)
+            if not message_id:
+                return
+            
+            user_info = self.bot.get_chat(user_id)
+            user_full_name = user_info.first_name if user_info.first_name else "مستخدم"
+            username = user_info.username
+            
+            if username:
+                display_link = f"<a href='https://t.me/{username}'>{user_full_name}</a>"
+            else:
+                display_link = f"<a href='tg://user?id={user_id}'>{user_full_name}</a>"
+            
+            votes_count = len(self.contest_votes.get(contest_id, {}).get(user_id, set()))
+            
+            end_type = contest.get('end_type', 'time')
+            end_time = contest.get('end_time')
+            target_votes = contest.get('target_votes')
+            
+            info_text = ""
+            if end_type == 'time' and end_time:
+                now = datetime.now(self.baghdad_tz)
+                if end_time > now:
+                    remaining = end_time - now
+                    hours = remaining.seconds // 3600
+                    minutes = (remaining.seconds % 3600) // 60
+                    info_text = f"\n⏰ متبقي: {hours} ساعة و {minutes} دقيقة"
+            elif end_type == 'votes' and target_votes:
+                info_text = f"\n🎯 الهدف: {target_votes} تصويت"
+            
+            updated_text = (
+                f"👤 **مشارك**\n\n"
+                f"{display_link}\n\n"
+                f"🎯 عدد الأصوات: {votes_count}{info_text}"
+            )
+            
+            self.bot.edit_message_text(
+                chat_id=contest['main_channel_id'],
+                message_id=message_id,
+                text=updated_text,
+                parse_mode="HTML",
+                reply_markup=self.get_participant_vote_markup(contest_id, user_id, user_full_name)
+            )
+            
+        except Exception as e:
+            print(f"خطأ في تحديث رسالة المشارك: {e}")
+
+    def _update_contest_message(self, contest_id):
+        contest = self.active_contests.get(contest_id)
+        if not contest or not contest.get('active', True):
+            return
+        
+        participants_count = len(contest['participants'])
+        end_type = contest.get('end_type', 'time')
+        end_time = contest.get('end_time')
+        target_votes = contest.get('target_votes')
+        
+        info_text = ""
+        if end_type == 'time' and end_time:
+            now = datetime.now(self.baghdad_tz)
+            if end_time > now:
+                remaining = end_time - now
+                hours = remaining.seconds // 3600
+                minutes = (remaining.seconds % 3600) // 60
+                info_text = f"\n⏰ متبقي: {hours} ساعة و {minutes} دقيقة"
+            else:
+                info_text = "\n⏰ **انتهت المسابقة!**"
+        elif end_type == 'votes' and target_votes:
+            info_text = f"\n🎯 الهدف: {target_votes} تصويت"
+        
+        updated_text = (
+            f"🏆 **مسابقة تصويتات** 🏆\n\n"
+            f"{contest['text']}\n\n"
+            f"📊 عدد المشاركين: {participants_count}{info_text}\n\n"
+            f"📌 اضغط على زر المشاركة للانضمام!"
+        )
+        
+        try:
+            self.bot.edit_message_text(
+                chat_id=contest['main_channel_id'],
+                message_id=contest['channel_message_id'],
+                text=updated_text,
+                parse_mode="Markdown",
+                reply_markup=self.get_contest_markup(contest_id)
+            )
+        except Exception:
+            pass
+
+    def register_handlers(self):
+        self.bot.message_handler(commands=['start'])(self.start_cmd)
+        
+        self.bot.callback_query_handler(func=lambda c: c.data == "back_to_main_menu")(self.handle_back_to_main_menu)
+        self.bot.callback_query_handler(func=lambda c: c.data == "my_channels_menu")(self.handle_my_channels_menu)
+        self.bot.callback_query_handler(func=lambda c: c.data == "add_channel_prompt")(self.handle_add_channel_prompt)
+        self.bot.callback_query_handler(func=lambda c: c.data == "view_my_channels")(self.handle_view_my_channels)
+        self.bot.callback_query_handler(func=lambda c: c.data == "delete_channel_prompt")(self.handle_delete_channel_prompt)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("delete_channel__"))(self.handle_delete_channel_selection)
+        
+        self.bot.callback_query_handler(func=lambda c: c.data == "start_roulette_select_channel_prompt")(self.handle_start_roulette_select_channel_prompt)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("select_roulette_channel__"))(self.handle_select_roulette_channel)
+        self.bot.callback_query_handler(func=lambda c: c.data == "select_roulette_type_prompt")(self.handle_select_roulette_type_prompt_back)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("select_roulette_type_"))(self.handle_select_roulette_type)
+        self.bot.callback_query_handler(func=lambda c: c.data == "select_draw_method_prompt")(self.handle_select_draw_method_prompt_back)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("select_draw_method_"))(self.handle_select_draw_method)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("auto_draw_unit_"))(self.handle_auto_draw_unit)
+        self.bot.callback_query_handler(func=lambda c: c.data == "choose_style_instructions")(self.handle_choose_style_instructions)
+        self.bot.callback_query_handler(func=lambda c: c.data == "prompt_conditional_channel")(self.handle_prompt_conditional_channel)
+        self.bot.callback_query_handler(func=lambda c: c.data == "back_to_roulette_creation_options")(self.handle_back_to_roulette_creation_options)
+        self.bot.callback_query_handler(func=lambda c: c.data == "send_conditional_channel_link_prompt")(self.handle_send_conditional_channel_link_prompt)
+        self.bot.callback_query_handler(func=lambda c: c.data == "skip_conditional_channel")(self.handle_skip_conditional_channel)
+        
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("join_roulette_"))(self.handle_join_roulette)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("toggle_participation_"))(self.handle_toggle_participation)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("start_draw_"))(self.handle_start_draw)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("exclude_participant_"))(self.handle_exclude_participant)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("remind_me_roulette_"))(self.handle_remind_me_roulette)
+        self.bot.callback_query_handler(func=lambda c: c.data == "remind_me_global_info")(self.handle_remind_me_global_info)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("view_participants_"))(self.handle_view_participants)
+        self.bot.callback_query_handler(func=lambda c: c.data == "show_help_info")(self.handle_show_help_info)
+
+        self.bot.callback_query_handler(func=lambda c: c.data == "admin_panel")(self.handle_admin_panel)
+        self.bot.callback_query_handler(func=lambda c: c.data == "show_bot_stats")(self.handle_show_bot_stats)
+        self.bot.callback_query_handler(func=lambda c: c.data == "add_global_forced_channel_prompt")(self.handle_add_global_forced_channel_prompt)
+        self.bot.callback_query_handler(func=lambda c: c.data == "remove_global_forced_channel_prompt")(self.handle_remove_global_forced_channel_prompt)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("remove_global_channel__"))(self.handle_remove_global_channel_selection)
+        self.bot.callback_query_handler(func=lambda c: c.data == "stop_bot_for_maintenance")(self.handle_stop_bot_for_maintenance)
+        self.bot.callback_query_handler(func=lambda c: c.data == "start_bot_from_maintenance")(self.handle_start_bot_from_maintenance)
+        
+        # إدارة المطورين
+        self.bot.callback_query_handler(func=lambda c: c.data == "add_developer_prompt")(self.handle_add_developer_prompt)
+        self.bot.callback_query_handler(func=lambda c: c.data == "remove_developer_prompt")(self.handle_remove_developer_prompt)
+        self.bot.message_handler(func=lambda m: self.user_states.get(m.from_user.id) == 'awaiting_add_developer_id')(self.handle_add_developer_id)
+        self.bot.message_handler(func=lambda m: self.user_states.get(m.from_user.id) == 'awaiting_remove_developer_id')(self.handle_remove_developer_id)
+
+        # مسابقات التصويت
+        self.bot.callback_query_handler(func=lambda c: c.data == "start_contest_select_channel")(self.handle_start_contest_select_channel)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("select_contest_channel__"))(self.handle_select_contest_channel)
+        self.bot.callback_query_handler(func=lambda c: c.data in ["contest_end_time", "contest_end_votes"])(self.handle_contest_end_type)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("contest_duration_"))(self.handle_contest_duration)
+        self.bot.message_handler(func=lambda m: self.user_states.get(m.from_user.id) == 'awaiting_contest_text')(self.handle_contest_text)
+        self.bot.message_handler(func=lambda m: self.user_states.get(m.from_user.id) == 'awaiting_contest_target_votes')(self.handle_contest_target_votes)
+        self.bot.message_handler(func=lambda m: m.text and m.text.startswith('/start contest_'))(self.handle_contest_start_link)
+        self.bot.message_handler(func=lambda m: m.text and m.text.startswith('/start vote_'))(self.handle_vote_start_link)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("confirm_contest_"))(self.handle_confirm_contest)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("cancel_contest_"))(self.handle_cancel_contest)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("verify_"))(self.handle_verification)
+        self.bot.callback_query_handler(func=lambda c: c.data.startswith("contest_votes_"))(self.handle_contest_votes)
+
+        self.bot.message_handler(content_types=['text', 'audio', 'photo', 'video', 'document'], func=lambda message: True)(self.handle_messages_by_state)
+
+    def start_cmd(self, message):
+        user_id = message.from_user.id
+        
+        # تحميل قنوات المستخدم من الداتابيز عند دخوله
+        self.user_bound_channels[user_id] = self.db.get_user_channels(user_id)
+        
+        if message.text and message.text.startswith('/start contest_'):
+            self.handle_contest_start_link(message)
+            return
+        if message.text and message.text.startswith('/start vote_'):
+            self.handle_vote_start_link(message)
+            return
+            
+        if not self._check_bot_status(message):
+            return
+        
+        if not self._check_global_forced_subscription_message(message):
+            return
+
+        if user_id not in self.known_users:
+            self.known_users.add(user_id)
+            self.total_users_count += 1
+            user_full_name = message.from_user.full_name or message.from_user.first_name or "غير معروف"
+            user_username = message.from_user.username if message.from_user.username else "لا يوجد"
+            try:
+                self.bot.send_message(
+                    self.ADMIN_ID,
+                    f"دخول مستخدم جديد للبوت! \n"
+                    f"الاسم: {user_full_name}\n"
+                    f"المعرف: @{user_username}\n"
+                    f"الآيدي: `{user_id}`\n"
+                    f"العدد الكلي للمستخدمين: {self.total_users_count}",
+                    parse_mode="Markdown"
+                )
+            except Exception:
+                pass
+
+        self.user_states.pop(user_id, None)
+        self.user_temp_data.pop(user_id, None)
+
+        user_full_name_fallback = message.from_user.full_name or message.from_user.first_name or "صديقي"
+
+        welcome_message_parts = []
+        welcome_message_parts.append("👑 اهلا بكم في روليت الملوك 👑\n\n")
+        welcome_part = f"أهلاً بك <a href='tg://user?id={user_id}'>{user_full_name_fallback}</a>"
+        welcome_message_parts.append(welcome_part)
+        welcome_message_parts.append("، يسرني وجودك هنا! \n\n")
+        welcome_message_parts.append("هذا البوت يتيح لك تنظيم سحوبات وروليتات بسهولة وفعالية في قنواتك، مع خيارات متعددة لتلبية احتياجاتك. ")
+        welcome_message_parts.append("سواء كنت ترغب في سحب يدوي أو تلقائي، أو حتى سحب محمي، كل ذلك متاح لك.\n\n")
+        welcome_message_parts.append("ابدأ الآن بتحديد القناة التي تود إجراء السحب فيها، أو قم بإدارة قنواتك المضافة. ")
+        welcome_message_text = "".join(welcome_message_parts)
+
+        self.bot.send_message(
+            message.chat.id,
+            welcome_message_text,
+            reply_markup=self.main_menu_kb(user_id),
+            parse_mode="HTML"
+        )
+
+    def handle_contest_start_link(self, message):
+        user_id = message.from_user.id
+        
+        if not self._check_bot_status(message):
+            return
+        if not self._check_global_forced_subscription_message(message):
+            return
+        
+        contest_id = message.text.replace('/start contest_', '').strip()
+        
+        contest = self.active_contests.get(contest_id)
+        if not contest:
+            self.bot.send_message(user_id, "❌ المسابقة غير موجودة أو انتهت.")
+            return
+        
+        if not contest.get('active', True):
+            self.bot.send_message(user_id, "❌ المسابقة منتهية.")
+            return
+        
+        # التحقق من الاشتراك في قناة المسابقة والقناة الإجبارية
+        if not self._check_contest_channel_subscription(contest_id, user_id):
+            channel_username = contest.get('main_channel_username')
+            msg = "⚠️ يجب عليك الاشتراك في القناة للمشاركة!\n\n"
+            
+            # إضافة القنوات الإجبارية للرسالة
+            if self.global_forced_channels:
+                for cid, c_info in self.global_forced_channels.items():
+                    if not self._is_channel_member(cid, user_id):
+                        link_to_send = f"https://t.me/{c_info['username']}" if c_info['username'] else f"{c_info['title']}"
+                        msg += f"📢 قناة إجبارية: {link_to_send}\n"
+            
+            msg += f"\n📢 قناة المسابقة: https://t.me/{channel_username}\n\n"
+            msg += f"🔔 بعد الاشتراك، اضغط على رابط المشاركة مرة أخرى."
+            
+            self.bot.send_message(user_id, msg)
+            return
+        
+        if user_id in contest['participants']:
+            self.bot.send_message(user_id, "⚠️ أنت مشترك بالفعل في هذه المسابقة!")
+            return
+        
+        user_full_name = message.from_user.full_name or message.from_user.first_name or "مستخدم"
+        username = message.from_user.username
+        display_name = f"@{username}" if username else f"{user_full_name}"
+        
+        confirm_kb = InlineKeyboardMarkup(row_width=2)
+        confirm_kb.add(
+            InlineKeyboardButton("✅ تأكيد", callback_data=f"confirm_contest_{contest_id}", style="primary"),
+            InlineKeyboardButton("❌ إلغاء", callback_data=f"cancel_contest_{contest_id}")
+        )
+        
+        self.bot.send_message(
+            user_id,
+            f"📝 هل تريد المشاركة بالاسم التالي؟\n\n"
+            f"👤 {display_name}\n"
+            f"🆔 {user_id}",
+            reply_markup=confirm_kb
+        )
+        
+        self.user_temp_data[user_id] = {
+            'temp_contest_id': contest_id,
+            'temp_display_name': display_name
+        }
+
+    def handle_vote_start_link(self, message):
+        user_id = message.from_user.id
+        
+        if not self._check_bot_status(message):
+            return
+        if not self._check_global_forced_subscription_message(message):
+            return
+        
+        parts = message.text.replace('/start vote_', '').strip().split('_')
+        if len(parts) != 2:
+            self.bot.send_message(user_id, "❌ رابط غير صالح.")
+            return
+        
+        contest_id = parts[0]
+        participant_id = int(parts[1])
+        
+        contest = self.active_contests.get(contest_id)
+        if not contest:
+            self.bot.send_message(user_id, "❌ المسابقة غير موجودة.")
+            return
+        
+        if not contest.get('active', True):
+            self.bot.send_message(user_id, "❌ المسابقة منتهية.")
+            return
+        
+        # التحقق من الاشتراك في قناة المسابقة والقناة الإجبارية للتصويت
+        if not self._check_contest_channel_subscription(contest_id, user_id):
+            channel_username = contest.get('main_channel_username')
+            msg = "⚠️ يجب عليك الاشتراك في القناة للتصويت!\n\n"
+            
+            # إضافة القنوات الإجبارية للرسالة
+            if self.global_forced_channels:
+                for cid, c_info in self.global_forced_channels.items():
+                    if not self._is_channel_member(cid, user_id):
+                        link_to_send = f"https://t.me/{c_info['username']}" if c_info['username'] else f"{c_info['title']}"
+                        msg += f"📢 قناة إجبارية: {link_to_send}\n"
+            
+            msg += f"\n📢 قناة المسابقة: https://t.me/{channel_username}\n\n"
+            msg += f"🔔 بعد الاشتراك، اضغط على رابط التصويت مرة أخرى."
+            
+            self.bot.send_message(user_id, msg)
+            return
+        
+        if user_id == participant_id:
+            self.bot.send_message(user_id, "❌ لا يمكنك التصويت لنفسك!")
+            return
+        
+        if participant_id not in contest['participants']:
+            self.bot.send_message(user_id, "❌ هذا المشارك غير موجود.")
+            return
+        
+        if contest_id in self.user_votes and self.user_votes[contest_id] == user_id:
+            self.bot.send_message(user_id, "⚠️ لقد صوت مسبقاً!")
+            return
+        
+        # التحقق من عدد التصويتات للفائز
+        target_votes = contest.get('target_votes')
+        if target_votes:
+            current_votes = len(self.contest_votes.get(contest_id, {}).get(participant_id, set()))
+            if current_votes >= target_votes - 1:
+                # إذا كان هذا التصويت سيوصل للهدف
+                kb, correct_emoji = self.get_verification_markup(contest_id, participant_id)
+                self.contest_verification[contest_id] = {
+                    'voter_id': user_id,
+                    'participant_id': participant_id,
+                    'correct_emoji': correct_emoji,
+                    'is_winning_vote': True
+                }
+            else:
+                kb, correct_emoji = self.get_verification_markup(contest_id, participant_id)
+                self.contest_verification[contest_id] = {
+                    'voter_id': user_id,
+                    'participant_id': participant_id,
+                    'correct_emoji': correct_emoji,
+                    'is_winning_vote': False
+                }
+        else:
+            kb, correct_emoji = self.get_verification_markup(contest_id, participant_id)
+            self.contest_verification[contest_id] = {
+                'voter_id': user_id,
+                'participant_id': participant_id,
+                'correct_emoji': correct_emoji,
+                'is_winning_vote': False
+            }
+        
+        self.bot.send_message(
+            user_id,
+            f"🔐 لتسجيل تصويتك يرجى التحقق من أنك لست روبوت\nيرجى اختيار الإيموجي التالي من الأزرار أدناه:\n\n{correct_emoji}",
+            reply_markup=kb
+        )
+
+    def handle_back_to_main_menu(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+
+        user_id = call.from_user.id
+        self.user_states.pop(user_id, None)
+        self.user_temp_data.pop(user_id, None)
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        user_full_name_fallback = call.from_user.full_name or call.from_user.first_name or "صديقي"
+        user_username = call.from_user.username
+
+        welcome_message_parts = []
+        welcome_message_parts.append("👑 اهلا بكم في روليت الملوك 👑\n\n")
+        welcome_part = f"أهلاً بك <a href='tg://user?id={user_id}'>{user_full_name_fallback}</a>"
+        if user_username:
+            welcome_part += f" (@{user_username})"
+        welcome_message_parts.append(welcome_part)
+        welcome_message_parts.append("، يسرني وجودك هنا! \n\n")
+        welcome_message_parts.append("هذا البوت يتيح لك تنظيم سحوبات وروليتات بسهولة وفعالية في قنواتك، مع خيارات متعددة لتلبية احتياجاتك. ")
+        welcome_message_parts.append("سواء كنت ترغب في سحب يدوي أو تلقائي، أو حتى سحب محمي، كل ذلك متاح لك.\n\n")
+        welcome_message_parts.append("ابدأ الآن بتحديد القناة التي تود إجراء السحب فيها، أو قم بإدارة قنواتك المضافة. ")
+        welcome_message_text = "".join(welcome_message_parts)
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=welcome_message_text,
+                reply_markup=self.main_menu_kb(user_id),
+                parse_mode="HTML"
+            )
+        except:
+            pass
+
+    def handle_my_channels_menu(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.user_states[user_id] = 'my_channels_menu'
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text="إدارة قنواتك:",
+                reply_markup=self.my_channels_kb()
+            )
+        except:
+            pass
+
+    def handle_add_channel_prompt(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot.send_message(call.message.chat.id, self.CHANNEL_BINDING_INSTRUCTIONS)
+        self.user_states[user_id] = 'awaiting_channel_to_add_forward'
+
+    def handle_view_my_channels(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        channels = self.user_bound_channels.get(user_id)
+        if not channels:
+            self.bot.send_message(call.message.chat.id, "لم تقم بإضافة أي قنوات بعد. ")
+            return
+
+        channel_list_text = "قنواتك المضافة:\n"
+        for cid, c_info in channels.items():
+            channel_list_text += f"- {c_info.get('title', 'غير معروف')} (@{c_info.get('username', 'لا يوجد')})\n"
+        self.bot.send_message(call.message.chat.id, channel_list_text)
+
+    def handle_delete_channel_prompt(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        channels = self.user_bound_channels.get(user_id)
+        if not channels:
+            self.bot.send_message(call.message.chat.id, "لم تقم بإضافة أي قنوات لحذفها. ")
+            return
+
+        delete_kb = InlineKeyboardMarkup(row_width=1)
+        for cid, c_info in channels.items():
+            delete_kb.add(InlineKeyboardButton(f"{c_info.get('title', 'غير معروف')} ", callback_data=f"delete_channel__{cid}", style="primary"))
+        delete_kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="my_channels_menu"))
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text="اختر القناة لحذفها:",
+                reply_markup=delete_kb
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_channel_to_delete_selection'
+
+    def handle_delete_channel_selection(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        channel_id_str = call.data.split("__")[1]
+        channel_id = int(channel_id_str)
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        if user_id in self.user_bound_channels and channel_id in self.user_bound_channels[user_id]:
+            channel_info = self.user_bound_channels[user_id].pop(channel_id)
+            if not self.user_bound_channels[user_id]:
+                self.user_bound_channels.pop(user_id)
+            self.bot.send_message(call.message.chat.id, f"تم حذف القناة: {channel_info.get('title', 'غير معروف')}. ")
+        else:
+            self.bot.send_message(call.message.chat.id, "هذه القناة غير موجودة في قائمة قنواتك. ")
+
+        self.handle_my_channels_menu(call)
+
+    def handle_start_roulette_select_channel_prompt(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        channels = self.user_bound_channels.get(user_id)
+        if not channels:
+            self.bot.send_message(call.message.chat.id, "عليك إضافة قناة أولاً في قسم 'قنواتي' قبل إنشاء روليت. ")
+            return
+
+        select_channel_kb = InlineKeyboardMarkup(row_width=1)
+        for cid, c_info in channels.items():
+            select_channel_kb.add(InlineKeyboardButton(f"{c_info.get('title', 'غير معروف')} (@{c_info.get('username', 'لا يوجد')})", callback_data=f"select_roulette_channel__{cid}", style="primary"))
+        select_channel_kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="back_to_main_menu"))
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text="اختر القناة التي تريد نشر الروليت فيها:",
+                reply_markup=select_channel_kb
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_roulette_channel_selection'
+
+    def handle_select_roulette_channel(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        channel_id_str = call.data.split("__")[1]
+        channel_id = int(channel_id_str)
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        if user_id not in self.user_bound_channels or channel_id not in self.user_bound_channels[user_id]:
+            self.bot.send_message(call.message.chat.id, "القناة غير صالحة أو لم تعد مربوطة بحسابك. ")
+            self.handle_start_roulette_select_channel_prompt(call)
+            return
+
+        selected_channel_info = self.user_bound_channels[user_id][channel_id]
+        self.user_temp_data[user_id] = {
+            'main_channel_id': channel_id,
+            'main_channel_username': selected_channel_info['username'],
+            'main_channel_title': selected_channel_info['title']
+        }
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=f"تم اختيار قناة: {selected_channel_info['title']}\n\nاختر نوع الروليت:\n{self.ROULETTE_TYPE_TEXT_NORMAL}\n{self.ROULETTE_TYPE_TEXT_PROTECTED}",
+                reply_markup=self.roulette_type_selection_kb()
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_roulette_type_selection'
+
+    def handle_select_roulette_type_prompt_back(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        if 'main_channel_id' not in self.user_temp_data.get(user_id, {}):
+            self.handle_start_roulette_select_channel_prompt(call)
+            return
+
+        selected_channel_info = self.user_bound_channels[user_id][self.user_temp_data[user_id]['main_channel_id']]
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=f"تم اختيار قناة: {selected_channel_info['title']}\n\nاختر نوع الروليت:\n{self.ROULETTE_TYPE_TEXT_NORMAL}\n{self.ROULETTE_TYPE_TEXT_PROTECTED}",
+                reply_markup=self.roulette_type_selection_kb()
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_roulette_type_selection'
+
+    def handle_select_roulette_type(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        roulette_type = call.data.split("_")[3]
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        if 'main_channel_id' not in self.user_temp_data.get(user_id, {}):
+            self.bot.send_message(call.message.chat.id, "حدث خطأ، يرجى البدء من جديد. ")
+            self.start_cmd(call.message)
+            return
+
+        self.user_temp_data[user_id]['roulette_type'] = roulette_type
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=f"الخطوة التالية: نوع السحب\n\nاختر طريقة عمل السحب:\n{self.DRAW_METHOD_TEXT_MANUAL}\n{self.DRAW_METHOD_TEXT_AUTOMATIC}\n\nاختر الطريقة المناسبة لك",
+                reply_markup=self.draw_method_selection_kb()
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_draw_method_selection'
+
+    def handle_select_draw_method_prompt_back(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        if 'main_channel_id' not in self.user_temp_data.get(user_id, {}):
+            self.handle_start_roulette_select_channel_prompt(call)
+            return
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=f"الخطوة التالية: نوع السحب\n\nاختر طريقة عمل السحب:\n{self.DRAW_METHOD_TEXT_MANUAL}\n{self.DRAW_METHOD_TEXT_AUTOMATIC}\n\nاختر الطريقة المناسبة لك",
+                reply_markup=self.draw_method_selection_kb()
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_draw_method_selection'
+
+    def handle_select_draw_method(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        draw_method = call.data.split("_")[3]
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        if 'main_channel_id' not in self.user_temp_data.get(user_id, {}):
+            self.bot.send_message(call.message.chat.id, "حدث خطأ، يرجى البدء من جديد. ")
+            self.start_cmd(call.message)
+            return
+
+        self.user_temp_data[user_id]['draw_method'] = draw_method
+
+        if draw_method == 'manual':
+            try:
+                self.bot.edit_message_text(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    text=self.ROULETTE_TEXT_PROMPT,
+                    parse_mode="HTML"
+                )
+            except:
+                pass
+            self.user_states[user_id] = 'awaiting_roulette_text'
+        else:
+            try:
+                self.bot.edit_message_text(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    text="اختر وحدة المدة الزمنية للسحب التلقائي:",
+                    reply_markup=self.auto_draw_duration_unit_kb()
+                )
+            except:
+                pass
+            self.user_states[user_id] = 'awaiting_auto_draw_unit_selection'
+
+    def handle_auto_draw_unit(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        unit = call.data.split("_")[3]
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        self.user_temp_data[user_id]['auto_draw_unit'] = unit
+        self.bot.send_message(call.message.chat.id, f"أرسل المدة الزمنية بالعدد الذي اخترته ({unit}):")
+        self.user_states[user_id] = 'awaiting_auto_draw_value'
+
+    def handle_choose_style_instructions(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        if self.user_states.get(user_id) not in ['awaiting_roulette_options_choice', 'awaiting_roulette_text_edit_final']:
+            try:
+                self.bot.answer_callback_query(call.id, "لا يوجد كليشة سحب حالية لتعديلها. ", show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot.send_message(call.message.chat.id, self.ROULETTE_TEXT_PROMPT, parse_mode="HTML")
+        self.user_states[user_id] = 'awaiting_roulette_text_edit'
+
+    def handle_prompt_conditional_channel(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        if 'roulette_text' not in self.user_temp_data.get(user_id, {}):
+            try:
+                self.bot.answer_callback_query(call.id, "الرجاء إدخال كليشة السحب أولاً. ", show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot.send_message(call.message.chat.id, self.CONDITIONAL_CHANNEL_QUESTION, reply_markup=self.conditional_channel_choice_kb())
+        self.user_states[user_id] = 'awaiting_conditional_channel_choice'
+
+    def handle_back_to_roulette_creation_options(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        if 'roulette_text' not in self.user_temp_data.get(user_id, {}):
+            self.bot.send_message(call.message.chat.id, "حدث خطأ، يرجى البدء من جديد. ")
+            self.start_cmd(call.message)
+            return
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text="اختر أحد الخيارات:",
+                reply_markup=self.roulette_creation_options_kb()
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_roulette_options_choice'
+
+    def handle_send_conditional_channel_link_prompt(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot.send_message(call.message.chat.id, self.SEND_CONDITIONAL_CHANNEL_LINK)
+        self.user_states[user_id] = 'awaiting_conditional_channel_link'
+
+    def handle_skip_conditional_channel(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.user_temp_data[user_id]['conditional_channel_id'] = None
+        self.user_temp_data[user_id]['conditional_channel_username'] = None
+        self.bot.send_message(call.message.chat.id, "كم عدد الفائزين الذين تريد اختيارهم؟ \n(سيتوقف السحب حين يصل عدد المشاركين المتبقين لهذا العدد).")
+        self.user_states[user_id] = 'awaiting_winner_count'
+
+    def handle_join_roulette(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        
+        roulette_id = call.data.split("_")[2]
+        user_id = call.from_user.id
+        username = call.from_user.username
+        first_name = call.from_user.first_name
+
+        r = self.active_roulettes.get(roulette_id)
+        if not r:
+            try:
+                self.bot.answer_callback_query(call.id, "السحب غير موجود. ❗❌", show_alert=True)
+            except:
+                pass
+            return
+
+        if not self.is_developer(user_id):
+            if not self._is_channel_member(r['main_channel_id'], user_id):
+                try:
+                    self.bot.answer_callback_query(call.id, "⚠️ يجب الاشتراك في قناة السحب أولاً!", show_alert=True)
+                except:
+                    pass
+                channel_username = r.get('main_channel_username')
+                if channel_username:
+                    self.bot.send_message(
+                        user_id,
+                        f"⚠️ يجب عليك الاشتراك في قناة السحب للمشاركة:\nhttps://t.me/{channel_username}"
+                    )
+                return
+
+        if user_id == r['creator_id']:
+            if r.get('draw_started_manually', False):
+                try:
+                    self.bot.answer_callback_query(call.id, "لا يمكنك المشاركة في سحبك الخاص بعد بدء السحب. ", show_alert=True)
+                except:
+                    pass
+                return
+            if r['draw_method'] == 'automatic' and r.get('draw_time_unix') and time.time() >= r['draw_time_unix']:
+                try:
+                    self.bot.answer_callback_query(call.id, "لا يمكنك المشاركة في سحبك الخاص بعد بدء السحب. ", show_alert=True)
+                except:
+                    pass
+                return
+
+        if r.get('final_winners_determined', False):
+            try:
+                self.bot.answer_callback_query(call.id, "هذا السحب قد انتهى بالفعل وتم تحديد الفائزين. ", show_alert=True)
+            except:
+                pass
+            return
+
+        if not r['active']:
+            try:
+                self.bot.answer_callback_query(call.id, "المشاركة في هذا السحب متوقفة حالياً. ", show_alert=True)
+            except:
+                pass
+            return
+
+        if user_id in r['participants']:
+            try:
+                self.bot.answer_callback_query(call.id, "أنت مشارك بالفعل. ✅✔️", show_alert=True)
+            except:
+                pass
+            return
+
+        if r['roulette_type'] == 'protected' and user_id in self.banned_from_creator_roulettes.get(r['creator_id'], set()):
+            try:
+                self.bot.answer_callback_query(call.id, "تم استبعادك من سحوبات هذا المنشئ. ", show_alert=True)
+            except:
+                pass
+            return
+
+        if r['conditional_channel_id']:
+            try:
+                if not self._is_channel_member(r['conditional_channel_id'], user_id):
+                    try:
+                        self.bot.answer_callback_query(call.id, "عليك الاشتراك بالقناة. ", show_alert=True)
+                    except:
+                        pass
+                    conditional_channel_username = r.get('conditional_channel_username')
+                    if conditional_channel_username:
+                        link_to_send = f"https://t.me/{conditional_channel_username}"
+                        self.bot.send_message(user_id, f"الرجاء الانضمام إلى القناة الشرطية للمشاركة في السحب:\n{link_to_send}")
+                    return
+            except Exception:
+                try:
+                    self.bot.answer_callback_query(call.id, "خطأ في التحقق من الاشتراك في القناة الشرطية. ", show_alert=True)
+                except:
+                    pass
+                return
+
+        r['participants'].add(user_id)
+        if not r.get('draw_started_manually', False) and r['draw_method'] == 'manual':
+            r['current_draw_pool'].add(user_id)
+
+        try:
+            self.bot.answer_callback_query(call.id, "تم تسجيل مشاركتك! ")
+        except:
+            pass
+        self._update_roulette_message(roulette_id)
+
+        if r['roulette_type'] == 'protected':
+            try:
+                participant_name = first_name if first_name else "مجهول"
+                participant_info_for_creator = f"👤 {participant_name}"
+                if username:
+                    participant_info_for_creator += f" (@{username})"
+                participant_info_for_creator += f"\n🆔 {user_id}"
+
+                self.bot.send_message(
+                    r['creator_id'],
+                    f"مشاركة جديدة في سحبك: \n\nلقد شارك {participant_info_for_creator}\nعدد المشاركين الكلي: {len(r['participants'])} ",
+                    reply_markup=self.creator_exclude_kb(roulette_id, user_id)
+                )
+            except Exception:
+                pass
+
+    def handle_toggle_participation(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        roulette_id = call.data.split("_")[2]
+        user_id = call.from_user.id
+        r = self.active_roulettes.get(roulette_id)
+
+        if not r or user_id != r['creator_id']:
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+
+        if r['draw_method'] == 'automatic':
+            try:
+                self.bot.answer_callback_query(call.id, "لا يمكن التحكم بالمشاركة في السحب التلقائي يدوياً. ", show_alert=True)
+            except:
+                pass
+            return
+
+        if r.get('final_winners_determined', False):
+            try:
+                self.bot.answer_callback_query(call.id, "السحب قد انتهى ولا يمكن تغيير حالة المشاركة. ", show_alert=True)
+            except:
+                pass
+            return
+
+        if r.get('draw_started_manually', False):
+            try:
+                self.bot.answer_callback_query(call.id, "لا يمكن إيقاف المشاركة بعد بدء السحب اليدوي. ❗🚫", show_alert=True)
+            except:
+                pass
+            return
+
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        r['active'] = not r['active']
+        status_text = "تم تشغيل المشاركة. " if r['active'] else "تم إيقاف المشاركة. "
+        self._update_roulette_message(roulette_id)
+        self.bot.send_message(user_id, status_text)
+
+    def handle_start_draw(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        roulette_id = call.data.split("_")[2]
+        user_id = call.from_user.id
+        r = self.active_roulettes.get(roulette_id)
+
+        if not r or user_id != r['creator_id']:
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+
+        if r['draw_method'] == 'automatic':
+            try:
+                self.bot.answer_callback_query(call.id, "هذا السحب تلقائي وسيتم سحبه في الوقت المحدد. ", show_alert=True)
+            except:
+                pass
+            return
+
+        if r.get('final_winners_determined', False):
+            try:
+                self.bot.answer_callback_query(call.id, "تم الانتهاء من هذا السحب مسبقاً. ", show_alert=True)
+            except:
+                pass
+            return
+
+        if not r['participants'] and not r.get('draw_started_manually', False):
+            try:
+                self.bot.answer_callback_query(call.id, "لا يوجد مشاركون في السحب لبدء الاستبعاد.", show_alert=True)
+            except:
+                pass
+            return
+        
+        if r.get('draw_started_manually', False) and len(r.get('current_draw_pool', [])) <= r['winners_count']:
+            try:
+                self.bot.answer_callback_query(call.id, "لقد وصلت إلى عدد الفائزين المطلوب بالفعل.", show_alert=True)
+            except:
+                pass
+            return
+
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        if not r.get('draw_started_manually', False):
+            r['draw_started_manually'] = True
+            r['active'] = False
+            r['current_draw_pool'] = set(r['participants'])
+            self.bot.send_message(user_id, "بدأ السحب اليدوي!  اضغط 'استبعاد مشارك آخر' للمتابعة.")
+
+        self._perform_draw(roulette_id)
+
+    def handle_exclude_participant(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        parts = call.data.split("_")
+        roulette_id = parts[2]
+        participant_id = int(parts[3])
+        user_id = call.from_user.id
+        r = self.active_roulettes.get(roulette_id)
+
+        if not r or user_id != r['creator_id']:
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        if participant_id in r['participants']:
+            r['participants'].discard(participant_id)
+            if r.get('draw_started_manually', False) or r['draw_method'] == 'automatic':
+                r['current_draw_pool'].discard(participant_id)
+            
+            self.banned_from_creator_roulettes.setdefault(r['creator_id'], set()).add(participant_id)
+            self._update_roulette_message(roulette_id)
+            try:
+                self.bot.edit_message_text(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    text=f"تم استبعاد المستخدم {participant_id} من هذا السحب وسحوباتك المستقبلية. "
+                )
+            except:
+                pass
+        else:
+            self.bot.send_message(user_id, "هذا المشارك ليس في السحب أو تم استبعاده مسبقاً. ")
+
+    def handle_remind_me_roulette(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        roulette_id = call.data.split("_")[3]
+        user_id = call.from_user.id
+        r = self.active_roulettes.get(roulette_id)
+
+        if not r:
+            try:
+                self.bot.answer_callback_query(call.id, "السحب غير موجود. ❗❌", show_alert=True)
+            except:
+                pass
+            return
+
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        r['reminders'].add(user_id)
+        self.bot.send_message(user_id, "سيتم إشعارك إذا فزت في هذا السحب! ")
+
+    def handle_remind_me_global_info(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        try:
+            self.bot.answer_callback_query(call.id, "للتذكير، يجب عليك تفعيل زر التذكير لكل سحب على حدة في رسالة السحب. هذا الزر يعرض معلومات فقط. ", show_alert=True)
+        except:
+            pass
+
+    def handle_view_participants(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        roulette_id = call.data.split("_")[2]
+        user_id = call.from_user.id
+        r = self.active_roulettes.get(roulette_id)
+
+        if not r or user_id != r['creator_id']:
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+
+        participants_to_show = r['current_draw_pool'] if r.get('draw_started_manually', False) or r['draw_method'] == 'automatic' else r['participants']
+        participants_count = len(participants_to_show)
+        try:
+            self.bot.answer_callback_query(call.id, f"عدد المشاركين الحاليين: {participants_count} ", show_alert=True)
+        except:
+            pass
+
+        if not participants_to_show:
+            self.bot.send_message(user_id, "لا يوجد مشاركون حالياً في هذا السحب.")
+            return
+
+        participants_list = []
+        for p_id in participants_to_show:
+            try:
+                p_info = self.bot.get_chat(p_id)
+                p_name = p_info.first_name if p_info.first_name else "مجهول"
+                p_username = f" (@{p_info.username})" if p_info.username else ""
+                participants_list.append(f" {p_name}{p_username} (ID: {p_id})")
+            except Exception:
+                participants_list.append(f"المستخدم (ID: {p_id})")
+
+        message_text = "قائمة المشاركين الحاليين:\n" + "\n".join(participants_list)
+        self.bot.send_message(user_id, message_text)
+
+    def handle_show_help_info(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        help_text = (
+            "دليل استخدام بوت الروليت:\n\n"
+            "1. **إضافة قناة (قنواتي):**\n"
+            "   - اضغط على 'إضافة قناة ➕'.\n"
+            "   - أضف البوت كمشرف في قناتك وأعطه الصلاحيات اللازمة (خاصة إرسال الرسائل).\n"
+            "   - قم بإعادة توجيه أي رسالة من قناتك إلى البوت.\n"
+            "   - سيتم ربط القناة بنجاح ويمكنك استخدامها لإنشاء السحوبات.  \n\n"
+            "2. **بدء روليت:**\n"
+            "   - اضغط على 'بدء روليت ' واختر القناة التي أضفتها مسبقاً.\n"
+            "   - **اختر نوع الروليت:**\n"
+            "     - **الروليت العادي:** سحب بسيط بدون شروط إضافية.\n"
+            "     - **الروليت المحمي:** يمنع المشاركين الذين قمت باستبعادهم مسبقاً من الانضمام مجدداً إلى سحوباتك.\n"
+            "   - **اختر طريقة السحب:**\n"
+            "     - **سحب يدوي:** أنت تتحكم بتوقيت كل استبعاد حتى الوصول لعدد الفائزين المطلوب.\n"
+            "     - **سحب تلقائي:** يتم تحديد موعد نهائي، وعندها سيبدأ البوت تلقائياً باستبعاد المشاركين بشكل متتابع حتى الوصول لعدد الفائزين.\n"
+            "   - **إرسال كليشة السحب :** هذه هي الرسالة التي ستظهر في القناة، يمكنك استخدام تنسيقات HTML.\n"
+            "   - **إضافة قناة شرط (اختياري) :** يمكنك إضافة قناة إجبارية للانضمام لكي يتمكن المستخدم من المشاركة في السحب.\n"
+            "   - **تحديد عدد الفائزين :** أدخل العدد النهائي للمشاركين الذين تريدهم أن يفوزوا.\n\n"
+            "3. **المسابقات:**\n"
+            "   - **المشاركة في المسابقة:** يجب أن تكون مشتركاً في قناة المسابقة والقناة الإجبارية.\n"
+            "   - **التصويت في المسابقة:** يجب أن تكون مشتركاً في قناة المسابقة والقناة الإجبارية.\n"
+            "   - **نوع إنهاء المسابقة:**\n"
+            "     - **بوقت محدد:** تنتهي المسابقة بعد وقت معين.\n"
+            "     - **بعدد تصويتات:** أول مشارك يوصل للعدد المطلوب من التصويتات يكسب.\n"
+            "   - عند وصول أي مشارك للعدد المطلوب من التصويتات، تنتهي المسابقة تلقائياً ويتم إعلان الفائز."
+        )
+        self.bot.send_message(call.message.chat.id, help_text, parse_mode="HTML")
+
+    def handle_admin_panel(self, call):
+        user_id = call.from_user.id
+        if not self.is_developer(user_id):
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text="لوحة الأدمن :",
+                reply_markup=self.admin_panel_kb()
+            )
+        except:
+            pass
+
+    def handle_show_bot_stats(self, call):
+        user_id = call.from_user.id
+        if not self.is_developer(user_id):
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        total_bound_channels = sum(len(channels) for channels in self.user_bound_channels.values())
+        total_active_roulettes = len(self.active_roulettes)
+        total_global_forced_channels = len(self.global_forced_channels)
+        total_active_contests = len([c for c in self.active_contests.values() if c.get('active', True)])
+
+        stats_text = (
+            f"إحصائيات البوت: \n"
+            f"عدد المستخدمين الكلي: {self.total_users_count}\n"
+            f"عدد القنوات المربوطة من المستخدمين: {total_bound_channels}\n"
+            f"عدد الروليتات النشطة حالياً: {total_active_roulettes}\n"
+            f"عدد المسابقات النشطة: {total_active_contests}\n"
+            f"عدد قنوات الاشتراك الإجباري العالمية: {total_global_forced_channels}\n"
+            f"حالة البوت: {'نشط' if self.bot_active else 'متوقف للصيانة'}\n"
+            f"عدد المطورين: {len(self.DEVELOPERS)}"
+        )
+        self.bot.send_message(call.message.chat.id, stats_text)
+
+    def handle_add_global_forced_channel_prompt(self, call):
+        user_id = call.from_user.id
+        if not self.is_developer(user_id):
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot.send_message(call.message.chat.id, "أضف البوت كمشرف في القناة الإجبارية ثم أعد توجيه أي رسالة من القناة إلى هنا لإضافتها.")
+        self.user_states[user_id] = 'awaiting_global_forced_channel_forward'
+
+    def handle_remove_global_forced_channel_prompt(self, call):
+        user_id = call.from_user.id
+        if not self.is_developer(user_id):
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        if not self.global_forced_channels:
+            self.bot.send_message(call.message.chat.id, "لا توجد قنوات اشتراك إجباري لإزالتها. ")
+            return
+
+        remove_kb = InlineKeyboardMarkup(row_width=1)
+        for cid, c_info in self.global_forced_channels.items():
+            remove_kb.add(InlineKeyboardButton(f"{c_info.get('title', 'غير معروف')} ", callback_data=f"remove_global_channel__{cid}", style="primary"))
+        remove_kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel"))
+        
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text="اختر قناة الاشتراك الإجباري لإزالتها:",
+                reply_markup=remove_kb
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_global_forced_channel_removal_selection'
+
+    def handle_remove_global_channel_selection(self, call):
+        user_id = call.from_user.id
+        if not self.is_developer(user_id):
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        channel_id_str = call.data.split("__")[1]
+        channel_id = int(channel_id_str)
+
+        if channel_id in self.global_forced_channels:
+            channel_info = self.global_forced_channels.pop(channel_id)
+            self.bot.send_message(call.message.chat.id, f"تم إزالة قناة الاشتراك الإجباري: {channel_info.get('title', 'غير معروف')}. ")
+        else:
+            self.bot.send_message(call.message.chat.id, "هذه القناة ليست من قنوات الاشتراك الإجباري. ")
+        self.handle_admin_panel(call)
+
+    def handle_stop_bot_for_maintenance(self, call):
+        user_id = call.from_user.id
+        if not self.is_developer(user_id):
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot_active = False
+        self.bot.send_message(call.message.chat.id, "تم إيقاف البوت للصيانة. لن يتمكن المستخدمون العاديون من التفاعل معه الآن. ")
+        self.handle_admin_panel(call)
+
+    def handle_start_bot_from_maintenance(self, call):
+        user_id = call.from_user.id
+        if not self.is_developer(user_id):
+            try:
+                self.bot.answer_callback_query(call.id, self.NOT_YOUR_COMMAND_MSG, show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot_active = True
+        self.bot.send_message(call.message.chat.id, "تم تشغيل البوت. يمكن للمستخدمين التفاعل معه الآن. ")
+        self.handle_admin_panel(call)
+
+    # ========== إدارة المطورين ==========
+    def handle_add_developer_prompt(self, call):
+        user_id = call.from_user.id
+        if user_id != self.ADMIN_ID:
+            try:
+                self.bot.answer_callback_query(call.id, "هذا الأمر للمطور الرئيسي فقط!", show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        self.bot.send_message(
+            call.message.chat.id,
+            "📝 أرسل معرف المستخدم (ID) لإضافته كمطور:\n\n"
+            "مثال: `8189264362`\n\n"
+            "💡 يمكنك الحصول على ID المستخدم من بوت @userinfobot"
+        )
+        self.user_states[user_id] = 'awaiting_add_developer_id'
+
+    def handle_add_developer_id(self, message):
+        user_id = message.from_user.id
+        if user_id != self.ADMIN_ID:
+            return
+        
+        try:
+            new_dev_id = int(message.text.strip())
+            if self.add_developer(new_dev_id):
+                self.bot.send_message(
+                    message.chat.id,
+                    f"✅ تم إضافة المطور بنجاح!\n\n"
+                    f"🆔 المعرف: `{new_dev_id}`\n"
+                    f"📋 قائمة المطورين الحالية: {self.DEVELOPERS}"
+                )
+            else:
+                self.bot.send_message(
+                    message.chat.id,
+                    f"⚠️ هذا المستخدم مطور بالفعل!\n\n"
+                    f"📋 قائمة المطورين: {self.DEVELOPERS}"
+                )
+        except ValueError:
+            self.bot.send_message(message.chat.id, "❌ خطأ: الرجاء إرسال معرف صحيح (أرقام فقط).")
+        
+        self.user_states.pop(user_id, None)
+
+    def handle_remove_developer_prompt(self, call):
+        user_id = call.from_user.id
+        if user_id != self.ADMIN_ID:
+            try:
+                self.bot.answer_callback_query(call.id, "هذا الأمر للمطور الرئيسي فقط!", show_alert=True)
+            except:
+                pass
+            return
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        
+        if len(self.DEVELOPERS) <= 1:
+            self.bot.send_message(
+                call.message.chat.id,
+                "⚠️ لا يمكن حذف المطور الأخير! يجب أن يبقى مطور واحد على الأقل."
+            )
+            return
+        
+        devs_list = "\n".join([f"• `{dev}`" for dev in self.DEVELOPERS if dev != self.ADMIN_ID])
+        self.bot.send_message(
+            call.message.chat.id,
+            f"📝 أرسل معرف المستخدم (ID) لحذفه من المطورين:\n\n"
+            f"📋 قائمة المطورين الحالية (ما عدا الرئيسي):\n{devs_list}\n\n"
+            f"مثال: `8189264362`"
+        )
+        self.user_states[user_id] = 'awaiting_remove_developer_id'
+
+    def handle_remove_developer_id(self, message):
+        user_id = message.from_user.id
+        if user_id != self.ADMIN_ID:
+            return
+        
+        try:
+            dev_id = int(message.text.strip())
+            if dev_id == self.ADMIN_ID:
+                self.bot.send_message(message.chat.id, "❌ لا يمكن حذف المطور الرئيسي!")
+                self.user_states.pop(user_id, None)
+                return
+            
+            if self.remove_developer(dev_id):
+                self.bot.send_message(
+                    message.chat.id,
+                    f"✅ تم حذف المطور بنجاح!\n\n"
+                    f"🆔 المعرف: `{dev_id}`\n"
+                    f"📋 قائمة المطورين المتبقية: {self.DEVELOPERS}"
+                )
+            else:
+                self.bot.send_message(
+                    message.chat.id,
+                    f"⚠️ هذا المستخدم ليس مطوراً!\n\n"
+                    f"📋 قائمة المطورين: {self.DEVELOPERS}"
+                )
+        except ValueError:
+            self.bot.send_message(message.chat.id, "❌ خطأ: الرجاء إرسال معرف صحيح (أرقام فقط).")
+        
+        self.user_states.pop(user_id, None)
+
+    # ========== مسابقات التصويت ==========
+    def handle_start_contest_select_channel(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+        
+        channels = self.user_bound_channels.get(user_id)
+        if not channels:
+            self.bot.send_message(call.message.chat.id, "⚠️ عليك إضافة قناة أولاً في قسم 'قنواتي' قبل إنشاء مسابقة.")
+            return
+
+        select_channel_kb = InlineKeyboardMarkup(row_width=1)
+        for cid, c_info in channels.items():
+            select_channel_kb.add(InlineKeyboardButton(
+                f"{c_info.get('title', 'غير معروف')} (@{c_info.get('username', 'لا يوجد')})", 
+                callback_data=f"select_contest_channel__{cid}", style="primary"))
+        select_channel_kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="back_to_main_menu"))
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text="📢 اختر القناة التي تريد نشر المسابقة فيها:",
+                reply_markup=select_channel_kb
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_contest_channel_selection'
+
+    def handle_select_contest_channel(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        
+        user_id = call.from_user.id
+        channel_id_str = call.data.split("__")[1]
+        channel_id = int(channel_id_str)
+        try:
+            self.bot.answer_callback_query(call.id)
+        except:
+            pass
+
+        if user_id not in self.user_bound_channels or channel_id not in self.user_bound_channels[user_id]:
+            self.bot.send_message(call.message.chat.id, "❌ القناة غير صالحة.")
+            return
+
+        selected_channel_info = self.user_bound_channels[user_id][channel_id]
+        self.user_temp_data[user_id] = {
+            'contest_main_channel_id': channel_id,
+            'contest_main_channel_username': selected_channel_info['username'],
+            'contest_main_channel_title': selected_channel_info['title']
+        }
+
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=f"✅ تم اختيار قناة: {selected_channel_info['title']}\n\n"
+                     f"اختر طريقة إنهاء المسابقة:\n\n"
+                     f"⏰ **بوقت محدد:** تنتهي بعد وقت معين\n"
+                     f"🎯 **بعدد تصويتات:** أول مشارك يوصل للعدد المطلوب يكسب",
+                reply_markup=self.contest_end_type_kb()
+            )
+        except:
+            pass
+        self.user_states[user_id] = 'awaiting_contest_end_type'
+
+    def handle_contest_end_type(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        
+        user_id = call.from_user.id
+        end_type = call.data.split("_")[2]  # time or votes
+        
+        self.user_temp_data[user_id]['contest_end_type'] = end_type
+        
+        try:
+            self.bot.answer_callback_query(call.id, f"✅ تم اختيار { 'الوقت' if end_type == 'time' else 'عدد التصويتات' }")
+        except:
+            pass
+        
+        if end_type == 'time':
+            try:
+                self.bot.edit_message_text(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    text="⏰ اختر مدة المسابقة:",
+                    reply_markup=self.contest_duration_kb()
+                )
+            except:
+                pass
+            self.user_states[user_id] = 'awaiting_contest_duration'
+        else:
+            try:
+                self.bot.edit_message_text(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    text="🎯 أرسل عدد التصويتات المطلوبة للفوز:\n\n"
+                         "مثال: `10`\n\n"
+                         "📌 أول مشارك يوصل لهذا العدد من التصويتات يفوز."
+                )
+            except:
+                pass
+            self.user_states[user_id] = 'awaiting_contest_target_votes'
+
+    def handle_contest_target_votes(self, message):
+        user_id = message.from_user.id
+        if self.user_states.get(user_id) != 'awaiting_contest_target_votes':
+            return
+        
+        try:
+            target_votes = int(message.text.strip())
+            if target_votes <= 0:
+                raise ValueError("يجب أن يكون العدد أكبر من صفر")
+            
+            self.user_temp_data[user_id]['contest_target_votes'] = target_votes
+            
+            # تعيين مدة افتراضية 24 ساعة (لأن المسابقة هتنتهي بالتصويتات مش بالوقت)
+            self.user_temp_data[user_id]['contest_duration_hours'] = 24
+            
+            self.bot.send_message(
+                message.chat.id,
+                f"✅ تم تحديد الهدف: {target_votes} تصويت\n\n"
+                f"📝 الآن أرسل كليشة المسابقة (النص الذي سيظهر في القناة):"
+            )
+            self.user_states[user_id] = 'awaiting_contest_text'
+            
+        except ValueError:
+            self.bot.send_message(message.chat.id, "❌ خطأ: الرجاء إرسال عدد صحيح موجب.")
+        except Exception as e:
+            self.bot.send_message(message.chat.id, f"❌ حدث خطأ: {e}")
+
+    def handle_contest_duration(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        if not self._check_global_forced_subscription_callback(call):
+            return
+        
+        user_id = call.from_user.id
+        duration_str = call.data.split("_")[2]
+        
+        if duration_str == "1day":
+            duration_hours = 24
+        else:
+            duration_hours = int(duration_str)
+        
+        self.user_temp_data[user_id]['contest_duration_hours'] = duration_hours
+        
+        try:
+            self.bot.answer_callback_query(call.id, f"✅ تم اختيار {duration_hours} ساعة")
+        except:
+            pass
+        
+        try:
+            self.bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=f"✅ تم اختيار المدة: {duration_hours} ساعة\n\n📝 الآن أرسل كليشة المسابقة (النص الذي سيظهر في القناة):",
+            )
+        except:
+            pass
+        
+        self.user_states[user_id] = 'awaiting_contest_text'
+
+    def handle_contest_text(self, message):
+        user_id = message.from_user.id
+        if self.user_states.get(user_id) != 'awaiting_contest_text':
+            return
+        
+        self.user_temp_data[user_id]['contest_text'] = message.text
+        self.user_states.pop(user_id, None)
+        self._publish_contest(user_id)
+        self.bot.send_message(message.chat.id, "✅ تم نشر المسابقة بنجاح في القناة!")
+
+    def handle_confirm_contest(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        
+        user_id = call.from_user.id
+        temp = self.user_temp_data.get(user_id)
+        if not temp:
+            try:
+                self.bot.answer_callback_query(call.id, "❌ حدث خطأ.", show_alert=True)
+            except:
+                pass
+            return
+        
+        contest_id = temp['temp_contest_id']
+        display_name = temp['temp_display_name']
+        
+        contest = self.active_contests.get(contest_id)
+        if not contest:
+            try:
+                self.bot.answer_callback_query(call.id, "❌ المسابقة غير موجودة.", show_alert=True)
+            except:
+                pass
+            return
+        
+        if not contest.get('active', True):
+            try:
+                self.bot.answer_callback_query(call.id, "❌ المسابقة منتهية!", show_alert=True)
+            except:
+                pass
+            return
+        
+        contest['participants'][user_id] = display_name
+        self.contest_votes[contest_id][user_id] = set()
+        
+        # حفظ المشارك في الداتابيز
+        try:
+            self.db.add_participant(contest_id, user_id, display_name)
+        except Exception as e:
+            print(f"خطأ في حفظ المشارك بالداتابيز: {e}")
+        
+        try:
+            self.bot.answer_callback_query(call.id, "✅ تم تسجيل مشاركتك!")
+        except:
+            pass
+        try:
+            self.bot.delete_message(call.message.chat.id, call.message.message_id)
+        except:
+            pass
+        
+        self._publish_participant_message(contest_id, user_id, display_name)
+        self._update_contest_message(contest_id)
+        
+        self.user_temp_data.pop(user_id, None)
+
+    def handle_cancel_contest(self, call):
+        user_id = call.from_user.id
+        try:
+            self.bot.answer_callback_query(call.id, "❌ تم الإلغاء.")
+        except:
+            pass
+        try:
+            self.bot.delete_message(call.message.chat.id, call.message.message_id)
+        except:
+            pass
+        self.user_temp_data.pop(user_id, None)
+
+    def handle_verification(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        
+        parts = call.data.split("_")
+        contest_id = parts[1]
+        participant_id = int(parts[2])
+        selected_emoji = parts[3]
+        voter_id = call.from_user.id
+        
+        verification = self.contest_verification.get(contest_id)
+        if not verification:
+            try:
+                self.bot.answer_callback_query(call.id, "❌ انتهت صلاحية التحقق.", show_alert=True)
+            except:
+                pass
+            return
+        
+        if verification['voter_id'] != voter_id:
+            try:
+                self.bot.answer_callback_query(call.id, "❌ هذا ليس حسابك.", show_alert=True)
+            except:
+                pass
+            return
+        
+        if verification['participant_id'] != participant_id:
+            try:
+                self.bot.answer_callback_query(call.id, "❌ خطأ في التحقق.", show_alert=True)
+            except:
+                pass
+            return
+        
+        contest = self.active_contests.get(contest_id)
+        if contest and not contest.get('active', True):
+            try:
+                self.bot.answer_callback_query(call.id, "❌ انتهت المسابقة!", show_alert=True)
+            except:
+                pass
+            return
+        
+        if selected_emoji == verification['correct_emoji']:
+            self.contest_votes[contest_id][participant_id].add(voter_id)
+            self.user_votes[contest_id] = voter_id
+            
+            # حفظ التصويت في الداتابيز
+            try:
+                self.db.add_vote(contest_id, voter_id, participant_id)
+            except Exception as e:
+                print(f"خطأ في حفظ التصويت بالداتابيز: {e}")
+            
+            try:
+                self.bot.answer_callback_query(call.id, "✅ تم تسجيل تصويتك بنجاح!")
+            except:
+                pass
+            try:
+                self.bot.delete_message(call.message.chat.id, call.message.message_id)
+            except:
+                pass
+            self.bot.send_message(voter_id, "🎉 شكراً لك! تم تسجيل تصويتك بنجاح.")
+            
+            self._update_participant_message(contest_id, participant_id)
+            self._update_contest_message(contest_id)
+            
+            # التحقق من الفائز (في حالة نظام التصويتات)
+            if contest and contest.get('end_type') == 'votes':
+                winner_id = self._check_contest_winner(contest_id)
+                if winner_id:
+                    self._finish_contest(contest_id, winner_id)
+                    # إلغاء المؤقت إذا كان موجود
+                    if contest.get('end_timer'):
+                        contest['end_timer'].cancel()
+            
+            self.contest_verification.pop(contest_id, None)
+        else:
+            try:
+                self.bot.answer_callback_query(call.id, "❌ إيموجي خاطئ! حاول مرة أخرى.", show_alert=True)
+            except:
+                pass
+
+    def handle_contest_votes(self, call):
+        if not self._check_bot_status_callback(call):
+            return
+        
+        parts = call.data.split("_")
+        contest_id = parts[2]
+        participant_id = int(parts[3])
+        
+        contest = self.active_contests.get(contest_id)
+        if not contest:
+            try:
+                self.bot.answer_callback_query(call.id, "❌ المسابقة غير موجودة.", show_alert=True)
+            except:
+                pass
+            return
+        
+        votes_count = len(self.contest_votes.get(contest_id, {}).get(participant_id, set()))
+        participant_name = contest['participants'].get(participant_id, "مشارك")
+        target_votes = contest.get('target_votes')
+        
+        msg = f"👤 {participant_name}\n🎯 عدد الأصوات: {votes_count}"
+        if target_votes:
+            msg += f"\n🎯 الهدف: {target_votes} تصويت"
+            if votes_count >= target_votes:
+                msg += "\n🏆 **وصل للهدف!**"
+        
+        try:
+            self.bot.answer_callback_query(call.id, msg, show_alert=True)
+        except:
+            pass
+
+    def handle_messages_by_state(self, message):
+        user_id = message.from_user.id
+        
+        # تجاوز إذا كان في حالة إضافة مطور أو تحديد عدد التصويتات
+        if self.user_states.get(user_id) in ['awaiting_add_developer_id', 'awaiting_remove_developer_id', 'awaiting_contest_target_votes']:
+            return
+            
+        if not self._check_bot_status(message):
+            return
+        if not self._check_global_forced_subscription_message(message):
+            return
+
+        current_state = self.user_states.get(user_id)
+
+        if current_state == 'awaiting_channel_to_add_forward':
+            if message.forward_from_chat and message.forward_from_chat.type == "channel":
+                channel = message.forward_from_chat
+                try:
+                    bot_member = self.bot.get_chat_member(channel.id, self.bot.get_me().id)
+                    if bot_member.status not in ['administrator', 'creator']:
+                        self.bot.send_message(message.chat.id, "البوت ليس مشرفاً في هذه القناة. الرجاء إضافة البوت كمشرف وإعادة التوجيه. ❗❌")
+                        return
+                except Exception:
+                    self.bot.send_message(message.chat.id, "حدث خطأ أثناء التحقق من صلاحيات البوت في القناة. تأكد من أن القناة عامة وأن البوت مشرف. ")
+                    return
+
+                # حفظ القناة في الداتابيز وتحديث الذاكرة
+                self.db.add_channel(user_id, channel.id, channel.title, channel.username)
+                self.user_bound_channels.setdefault(user_id, {})[channel.id] = {
+                    'title': channel.title,
+                    'username': channel.username
+                }
+                self.bot.send_message(message.chat.id, f"تم ربط القناة: {channel.title} (@{channel.username if channel.username else 'غير متوفر'}) ")
+                self.user_states.pop(user_id, None)
+                self.handle_my_channels_menu(message)
+            else:
+                self.bot.send_message(message.chat.id, "يرجى إعادة توجيه رسالة من قناة عامة أضفت فيها البوت كمشرف. ")
+
+        elif current_state == 'awaiting_global_forced_channel_forward':
+            if not self.is_developer(user_id):
+                self.bot.send_message(message.chat.id, self.NOT_YOUR_COMMAND_MSG)
+                return
+
+            if message.forward_from_chat and message.forward_from_chat.type == "channel":
+                channel = message.forward_from_chat
+                try:
+                    bot_member = self.bot.get_chat_member(channel.id, self.bot.get_me().id)
+                    if bot_member.status not in ['administrator', 'creator']:
+                        self.bot.send_message(message.chat.id, "البوت ليس مشرفاً في هذه القناة. الرجاء إضافة البوت كمشرف وإعادة التوجيه. ")
+                        return
+                except Exception:
+                    self.bot.send_message(message.chat.id, "حدث خطأ أثناء التحقق من صلاحيات البوت في القناة. تأكد من أن القناة عامة وأن البوت مشرف. ")
+                    return
+                
+                if channel.id in self.global_forced_channels:
+                    self.bot.send_message(message.chat.id, "هذه القناة مضافة بالفعل كقناة اشتراك إجباري. ")
+                else:
+                    self.global_forced_channels[channel.id] = {
+                        'title': channel.title,
+                        'username': channel.username
+                    }
+                    self.bot.send_message(message.chat.id, f"تم إضافة القناة {channel.title} (@{channel.username if channel.username else 'غير متوفر'}) كقناة اشتراك إجباري عالمي. ")
+                self.user_states.pop(user_id, None)
+                self.handle_admin_panel(message)
+            else:
+                self.bot.send_message(message.chat.id, "يرجى إعادة توجيه رسالة من قناة عامة أضفت فيها البوت كمشرف. ")
+
+        elif current_state == 'awaiting_roulette_text' or current_state == 'awaiting_roulette_text_edit':
+            self.user_temp_data[user_id]['roulette_text'] = message.text
+
+            if current_state == 'awaiting_roulette_text':
+                self.bot.send_message(message.chat.id, "تم حفظ الكليشة، اختر أحد الخيارات: ", reply_markup=self.roulette_creation_options_kb())
+            else:
+                self.bot.send_message(message.chat.id, "تم تحديث الكليشة، اختر أحد الخيارات: ✅🔄", reply_markup=self.roulette_creation_options_kb())
+
+            self.user_states[user_id] = 'awaiting_roulette_options_choice'
+
+        elif current_state == 'awaiting_conditional_channel_link':
+            channel_link = message.text.strip()
+            channel_identifier = self._get_channel_info_from_link(channel_link)
+
+            if not channel_identifier:
+                self.bot.send_message(message.chat.id, "الرابط غير صالح. الرجاء إرسال رابط قناة صحيح (مثال: @YourChannel أو https://t.me/YourChannel). ")
+                return
+
+            try:
+                chat = self.bot.get_chat(channel_identifier)
+                if chat.type != 'channel':
+                    self.bot.send_message(message.chat.id, "هذا ليس رابط قناة. الرجاء إرسال رابط قناة. ")
+                    return
+
+                self.user_temp_data[user_id]['conditional_channel_id'] = chat.id
+                self.user_temp_data[user_id]['conditional_channel_username'] = chat.username
+                self.bot.send_message(message.chat.id, f"تم حفظ القناة الشرطية: {chat.title} (@{chat.username or 'غير متوفر'}) ")
+                self.bot.send_message(message.chat.id, "كم عدد الفائزين الذين تريد اختيارهم؟ \n(سيتوقف السحب حين يصل عدد المشاركين المتبقين لهذا العدد).")
+                self.user_states[user_id] = 'awaiting_winner_count'
+
+            except Exception as e:
+                self.bot.send_message(message.chat.id, f"حدث خطأ: {e} ")
+
+        elif current_state == 'awaiting_winner_count':
+            try:
+                count = int(message.text)
+                if count < 0:
+                    raise ValueError("Non-negative number required")
+                self.user_temp_data[user_id]['winners_count'] = count
+                self._publish_roulette(user_id)
+                self.user_states.pop(user_id, None)
+                self.user_temp_data.pop(user_id, None)
+            except ValueError:
+                self.bot.send_message(message.chat.id, "الرجاء إرسال عدد صحيح موجب أو صفر (في حال أردت استبعاد الجميع عدا واحد فقط مثلاً). ")
+            except Exception as e:
+                self.bot.send_message(message.chat.id, f"حدث خطأ أثناء نشر الروليت: {e} ")
+                self.user_states.pop(user_id, None)
+                self.user_temp_data.pop(user_id, None)
+
+        elif current_state == 'awaiting_auto_draw_value':
+            try:
+                value = int(message.text)
+                if value <= 0:
+                    raise ValueError("Positive number required")
+
+                unit = self.user_temp_data[user_id].get('auto_draw_unit')
+                delay_seconds = 0
+
+                if unit == 'minutes':
+                    delay_seconds = value * 60
+                elif unit == 'hours':
+                    delay_seconds = value * 3600
+                elif unit == 'days':
+                    delay_seconds = value * 86400
+                else:
+                    raise ValueError("Invalid unit")
+
+                self.user_temp_data[user_id]['draw_time_unix'] = int(time.time() + delay_seconds)
+
+                self.bot.send_message(message.chat.id, self.ROULETTE_TEXT_PROMPT, parse_mode="HTML")
+                self.user_states[user_id] = 'awaiting_roulette_text'
+
+            except ValueError:
+                self.bot.send_message(message.chat.id, "الرجاء إرسال عدد صحيح موجب للمدة الزمنية. ❗❌")
+            except Exception as e:
+                self.bot.send_message(message.chat.id, f"حدث خطأ: {e} ")
+                self.user_states.pop(user_id, None)
+                self.user_temp_data.pop(user_id, None)
+
+        elif not message.text.startswith('/'):
+            self.bot.send_message(message.chat.id, "أمر غير مفهوم. الرجاء استخدام الأزرار أو /start للبدء. ❗❓", reply_markup=self.main_menu_kb(user_id))
+
+    def run(self):
+        logger.info("جاري تشغيل البوت...")
+        while True:
+            try:
+                self.bot.infinity_polling(timeout=30, long_polling_timeout=30)
+            except Exception as e:
+                logger.error(f"توقف البوت بسبب خطأ: {e}", exc_info=True)
+                logger.info("إعادة المحاولة خلال 5 ثوانٍ...")
+                time.sleep(5)
+
+if __name__ == '__main__':
+    try:
+        bot_instance = RouletteBot()
+        bot_instance.run()
+    except Exception as e:
+        logger.error(f"فشل تشغيل البوت نهائياً: {e}", exc_info=True)
+        raise
